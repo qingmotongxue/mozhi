@@ -1,0 +1,1288 @@
+import AppKit
+import PDFKit
+
+enum EditorVerification {
+    private struct Failure: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    private static let type = "org.xmind.openformat.xmind"
+
+    static func run(at folder: URL) {
+        do {
+            try verifyContainers(at: folder)
+            try verifyTimeline(at: folder)
+            try verifyInlineFileNaming()
+            try verifyRootFolding(at: folder)
+            try verifyInsertedAssets(at: folder)
+            try verifyMCPTransaction()
+            try verifyEditor(at: folder)
+            print("PASS: AI clipboard contents and feedback, toolbar, native MCP, and editor regressions")
+            fflush(stdout)
+            exit(EXIT_SUCCESS)
+        } catch {
+            fputs("Verification failed: \(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func expect(_ condition: Bool, _ message: String) throws {
+        if !condition { throw Failure(message) }
+    }
+
+    private static func verifyContainers(at folder: URL) throws {
+        let modern = try Data(contentsOf: folder.appendingPathComponent("modern-original.xmind"))
+        var workbook = Workbook()
+        let input = try XMindFile(data: modern, workbook: &workbook)
+        try expect(workbook.sheets.count == 2, "Modern workbook sheet count")
+        try expect(workbook.sheets[0].root.children("detached").count == 1, "Detached topic parsed")
+        try expect(workbook.sheets[0].root.children("summary").count == 1, "Summary topic parsed")
+        workbook.edit("left", in: 0) { $0["title"] = "兼容性已验证" }
+        workbook.edit("root-a", in: 0) { $0["branch"] = "folded" }
+        let written = try input.encode(workbook)
+        try written.write(to: folder.appendingPathComponent("modern-edited.xmind"))
+        var reopened = Workbook()
+        _ = try XMindFile(data: written, workbook: &reopened)
+        try expect(reopened.topic("left", in: 0)?.title == "兼容性已验证", "Modern edit survived save")
+        try expect(reopened.sheets[0].root.isFolded, "Fold state survived save")
+        try expect(reopened.topic("left", in: 0)?.noteText == "原文件备注\n", "Existing note is unchanged")
+        try expect(reopened.topic("left", in: 0)?["notes"] as? [String: Any] != nil, "Rich note record remains")
+        try expect(reopened.sheets[0].relationships.first?.title == "有关", "Relationship is unchanged")
+        let oldArchive = try ZipArchive(modern)
+        let newArchive = try ZipArchive(written)
+        for name in oldArchive.names where name != "content.json" {
+            let old = try oldArchive.read(name, limit: 100_000)
+            let new = try newArchive.read(name, limit: 100_000)
+            try expect(old == new, "Modern archive entry \(name) retained byte-for-byte")
+        }
+
+        let legacy = try Data(contentsOf: folder.appendingPathComponent("legacy-original.xmind"))
+        let legacyInput = try XMindFile(data: legacy, workbook: &workbook)
+        try expect(legacyInput.isLegacy, "Legacy detected")
+        try expect(workbook.topic("legacy-child", in: 0)?.noteText == "旧版备注", "Legacy note parsed")
+        workbook.edit("legacy-child", in: 0) { $0["title"] = "旧版已改"; $0["labels"] = ["新标签"] }
+        let child = newTopic("新增旧版主题")
+        workbook.insert([child], after: "legacy-child", in: 0, sibling: true)
+        guard let span = workbook.annotationSpan(for: ["legacy-child", child.id], in: 0) else {
+            throw Failure("Legacy sibling range")
+        }
+        let summaryID = workbook.addSummary(span, in: 0)
+        let boundaryID = workbook.addBoundary(span, in: 0)
+        let paths = RelationshipControls(first: CGPoint(x: 48, y: -24), second: CGPoint(x: 75, y: 18))
+        workbook.sheets[0]["relationships"] = [[
+            "id": "legacy-link", "class": "relationship", "end1Id": "legacy-child", "end2Id": child.id, "controlPoints": paths.data
+        ] as MapObject]
+        let legacyWritten = try legacyInput.encode(workbook)
+        try legacyWritten.write(to: folder.appendingPathComponent("legacy-edited.xmind"))
+        let legacyReopened = try XMindFile(data: legacyWritten, workbook: &reopened)
+        try expect(legacyReopened.isLegacy, "Output remains Legacy")
+        try expect(reopened.topic("legacy-child", in: 0)?.labels == ["新标签"], "Legacy label round-trip")
+        try expect(reopened.topic(child.id, in: 0)?.title == "新增旧版主题", "Legacy topic round-trip")
+        try expect(reopened.topic(summaryID, in: 0)?.title == "概要" &&
+                   (reopened.sheets[0].root["boundaries"] as? [MapObject])?.first?.id == boundaryID,
+                   "New legacy summary and boundary serialize into missing XML containers")
+        let legacyLink = reopened.sheets[0].relationships.first { $0.id == "legacy-link" }
+        try expect(legacyLink.flatMap { RelationshipControls.point(in: $0, at: 1) } == paths.second,
+                   "Legacy control shape survives save and reopen")
+        let legacyArchive = try ZipArchive(legacyWritten)
+        let xml = String(data: try legacyArchive.read("content.xml", limit: 100_000) ?? Data(), encoding: .utf8) ?? ""
+        try expect(xml.contains("style-1") && xml.contains("旧版富文本") && xml.contains("timestamp=\"1010\""),
+                   "Legacy unknown attributes and rich notes are retained")
+        let legacyAttachment = try legacyReopened.attachmentData(at: "attachments/fixture.txt")
+        try expect(legacyAttachment == Data("unchanged attachment".utf8), "Legacy attachment preserved")
+
+        let parsed = Workbook.pasteTopics("父主题\n\t子主题\n另一个主题", maxDepth: 12)
+        try expect(parsed.count == 2 && parsed[0].children().first?.title == "子主题", "Indented paste hierarchy")
+    }
+
+    private static func verifyTimeline(at folder: URL) throws {
+        var root = newTopic("项目时间轴")
+        root["structureClass"] = MapLayout.timeline.rawValue
+        var first = newTopic("准备")
+        var second = newTopic("上线")
+        let third = newTopic("复盘")
+        let briefing = newTopic("确认目标")
+        let release = newTopic("发布与检查")
+        first.setChildren([briefing, newTopic("拆分任务")])
+        second.setChildren([release])
+        let eventIDs = [first.id, second.id, third.id]
+        root.setChildren([first, second, third])
+        var workbook = Workbook(sheets: [newSheet("时间轴验收", root: root)])
+        guard let span = workbook.annotationSpan(for: [first.id, second.id], in: 0) else {
+            throw Failure("Timeline annotation span")
+        }
+        _ = workbook.addSummary(span, in: 0)
+        _ = workbook.addBoundary(span, in: 0)
+        let scene = MapScene(sheet: workbook.sheets[0], expanded: []) { _ in nil }
+        let events = eventIDs.compactMap { scene.byID[$0] }
+        try expect(events.count == 3 && events.map(\.rect.minX) == events.map(\.rect.minX).sorted() &&
+                   events.allSatisfy { $0.parent == root.id && $0.rect.midY == 0 },
+                   "Timeline milestones stay ordered on a horizontal axis with their original parent")
+        let axis = scene.edges.filter { $0.to.map(eventIDs.contains) == true }
+        try expect(axis.map(\.from) == [root.id, first.id, second.id], "Timeline edges connect consecutive milestones")
+        try expect((scene.byID[briefing.id]?.rect.midY ?? 0) < 0 && (scene.byID[release.id]?.rect.midY ?? 0) < 0 &&
+                   scene.boundaries.count == 1 && scene.summaryBrackets.count == 1,
+                   "Timeline detail branches are above the axis by default and support annotations")
+        let written = try XMindFile().encode(workbook)
+        try written.write(to: folder.appendingPathComponent("墨枝时间轴验收.xmind"), options: .atomic)
+        var reopened = Workbook()
+        _ = try XMindFile(data: written, workbook: &reopened)
+        try expect(reopened.sheets[0].root.mapLayout == .timeline &&
+                   reopened.sheets[0].root.children().map(\.id) == eventIDs,
+                   "The timeline structure and order survive saving and reopening")
+        reopened.edit(root.id, in: 0) { $0["structureClass"] = "org.xmind.ui.timeline.horizontal.down" }
+        let imported = MapScene(sheet: reopened.sheets[0], expanded: []) { _ in nil }
+        try expect(imported.layout == .timeline && (imported.byID[briefing.id]?.rect.midY ?? 0) > 0,
+                   "Imported horizontal timelines with an explicit lower lane are recognized")
+    }
+
+    private static func verifyInlineFileNaming() throws {
+        let controller = NSDocumentController.shared
+        guard let doc = try controller.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let editor = doc.windowControllers.first as? EditorController, let window = editor.window else {
+            throw Failure("Could not open an untitled naming fixture")
+        }
+        defer { doc.close() }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        editor.surface.documentName.performClick(nil)
+        let field = editor.surface.documentNameField
+        guard let input = field.currentEditor() as? NSTextView else { throw Failure("The header name field did not receive focus") }
+        try expect(editor.surface.documentName.alignment == .center && field.alignment == .center && input.alignment == .center,
+                   "The file name, placeholder, and active field editor share centered alignment")
+        try expect(!field.isHidden && editor.surface.documentName.isHidden && window.attachedSheet == nil,
+                   "Double-clicking the name activates editing inside the toolbar")
+        input.string = "取消的名称"
+        _ = editor.control(field, textView: input, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        try expect(field.isHidden && doc.fileURL == nil, "Escape cancels the first name without writing a file")
+
+        editor.surface.documentName.performClick(nil)
+        guard let activeInput = field.currentEditor() as? NSTextView else { throw Failure("The header name field cannot be reopened") }
+        let name = "原位命名-" + UUID().uuidString.prefix(8)
+        activeInput.string = name
+        _ = editor.control(field, textView: activeInput, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        let url = try MindDocument.localLibrary().appendingPathComponent(name).appendingPathExtension("xmind")
+        try expect(doc.fileURL == url && window.attachedSheet == nil && field.isHidden,
+                   "The first name immediately saves to the local folder without an additional panel")
+        var reopened = Workbook()
+        _ = try XMindFile(data: Data(contentsOf: url), workbook: &reopened)
+        try expect(reopened.sheets[0].root.title == doc.workbook.sheets[0].root.title,
+                   "The newly named XMind file can be reopened")
+        let duplicate = MindDocument()
+        var conflict: Error?
+        duplicate.renameFile(to: name) { conflict = $0 }
+        try expect(conflict != nil && duplicate.fileURL == nil, "A name collision does not replace the existing file")
+        duplicate.close()
+
+        let updatedTitle = "命名后自动保存"
+        editor.canvasRename(doc.workbook.sheets[0].root.id, to: updatedTitle)
+        let deadline = Date().addingTimeInterval(9)
+        while doc.hasUnautosavedChanges && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        }
+        _ = try XMindFile(data: Data(contentsOf: url), workbook: &reopened)
+        try expect(reopened.sheets[0].root.title == updatedTitle,
+                   "In-place autosave updates the file created by inline naming")
+    }
+
+    private static func verifyEditor(at folder: URL) throws {
+        let controller = NSDocumentController.shared
+        guard let doc = try controller.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let editor = doc.windowControllers.first as? EditorController,
+              let window = editor.window else { throw Failure("Native document controller could not open a window") }
+        doc.useExample()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.09))
+        window.makeFirstResponder(editor.surface.canvas)
+        try expect(doc.workbook.sheets.count == 2, "AppKit editor opened the two-sheet example")
+        editor.surface.layoutSubtreeIfNeeded()
+        editor.fit()
+        try expect(editor.surface.documentName.frame.midY == editor.surface.child.frame.midY &&
+                   editor.surface.canvas.frame.minY == 42, "The window title and tools share one header row")
+        try expect(editor.surface.canvas.frame.maxX == editor.surface.bounds.maxX, "The canvas uses the freed right edge")
+        let layoutButton = editor.surface.layoutChoice
+        let layoutTitle = doc.workbook.sheets[0].root.mapLayout.title
+        try expect(layoutButton.imagePosition == .imageOnly && layoutButton.toolTip == "更改导图布局 · \(layoutTitle)",
+                   "The layout icon keeps the current layout in its tooltip (\(layoutButton.toolTip ?? "missing"), expected \(layoutTitle))")
+        try verifyAIClipboard(in: editor.surface, window: window, folder: folder)
+        try verifyWindowZoom(window, surface: editor.surface)
+        try verifyNightMode(editor: editor, folder: folder)
+        try verifyLiveTopicSizing(editor, document: doc, in: window)
+        try verifyRightPan(editor, in: window)
+        try verifyOutlineView(editor, document: doc, in: window, folder: folder)
+        try verifyInlineSheetName(editor, document: doc, in: window)
+        try capture(editor.surface, at: folder.appendingPathComponent("editor-preview.png"))
+        let rootID = doc.workbook.sheets[0].root.id
+        let initialCount = doc.workbook.sheets[0].root.children().count
+        let beforeAdd = editor.surface.canvas.scene?.nodes.filter { $0.depth == 1 } ?? []
+        let tab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                   windowNumber: window.windowNumber, context: nil, characters: "\t",
+                                   charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+        editor.surface.canvas.keyDown(with: tab)
+        let addedID = editor.activeTopicID
+        try expect(addedID != rootID && doc.workbook.sheets[0].root.children().count == initialCount + 1,
+                   "Tab adds a real child to the selected root")
+        for node in beforeAdd {
+            let current = editor.surface.canvas.scene?.byID[node.id]
+            try expect(current?.direction == node.direction && current?.color == node.color,
+                       "Adding a branch keeps existing sides and colors")
+        }
+        let generatedTitle = doc.workbook.topic(addedID, in: 0)?.title
+        try expect(generatedTitle == "分支主题 1", "Root additions use distinguishable names")
+        try expect(editor.activeTopicIDs == [addedID] && inlineField(in: editor) == nil &&
+                   window.firstResponder === editor.surface.canvas, "Tab selects a new branch without editing")
+        let siblingKey = key(.keyDown, "r", code: 36, in: window)
+        editor.surface.canvas.keyDown(with: siblingKey)
+        let siblingID = editor.activeTopicID
+        try expect(siblingID != addedID && doc.workbook.sheets[0].root.children().contains { $0.id == siblingID } &&
+                   inlineField(in: editor) == nil, "Return selects a new sibling without editing")
+        doc.history.undo()
+        editor.canvasSelected(addedID)
+        let canvas = editor.surface.canvas
+        canvas.fit()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        try captureTopic(editor, id: addedID, at: folder.appendingPathComponent("topic-selected.png"))
+        canvas.keyDown(with: key(.keyDown, " ", code: 49, in: window))
+        canvas.keyUp(with: key(.keyUp, " ", code: 49, in: window))
+        guard let field = inlineField(in: editor) else {
+            throw Failure("Space did not open the inline title editor")
+        }
+        try expect(field.alignment == .center, "The branch name is centered while typing")
+        try captureTopic(editor, id: addedID, at: folder.appendingPathComponent("topic-editing.png"))
+        if let native = field.currentEditor() as? NSTextView { native.string = "编辑回读" }
+        else { field.stringValue = "编辑回读" }
+        editor.commitPending()
+        try expect(doc.workbook.topic(addedID, in: 0)?.title == "编辑回读", "Inline editor commits title")
+        let topicStyle = canvas.scene?.byID[addedID]?.displayText.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        try expect(topicStyle?.alignment == .center, "Branch titles also use centered alignment after wrapping")
+        try expect(doc.isDocumentEdited, "AppKit reports unsaved document changes")
+        doc.history.undo()
+        try expect(doc.workbook.topic(addedID, in: 0)?.title == generatedTitle, "Document undo")
+        doc.history.redo()
+        try expect(doc.workbook.topic(addedID, in: 0)?.title == "编辑回读", "Document redo")
+        let context = editor.canvasMenu(for: addedID)
+        guard let details = context.items.first(where: { $0.title == "编辑备注、标签与链接" }), let action = details.action else {
+            throw Failure("Topic metadata is missing from the context menu")
+        }
+        NSApp.sendAction(action, to: details.target, from: details)
+        guard let fields = editor.surface.topicInfoFields else { throw Failure("The topic editor did not open in the document") }
+        try expect(window.attachedSheet == nil && window.firstResponder === fields.note && fields.window === window,
+                   "Topic metadata is edited in the document window")
+        fields.note.string = "备注已回读"
+        fields.labels.stringValue = "样机、已验证"
+        fields.link.stringValue = "https://example.org/"
+        fields.apply.performClick(nil)
+        try expect(editor.surface.topicInfoFields == nil, "Applying metadata closes the temporary editor")
+        let savedTopic = doc.workbook.topic(addedID, in: 0)
+        try expect(savedTopic?.noteText == "备注已回读" && savedTopic?.labels == ["样机", "已验证"], "Topic metadata remains editable")
+        let branch = doc.workbook.sheets[0].root.children()[0]
+        editor.canvasMoved(addedID, onto: branch.id, placement: .inside)
+        try expect(doc.workbook.topic(branch.id, in: 0)?.children().last?.id == addedID, "Move under a different parent")
+        editor.canvasSelected(branch.id)
+        editor.foldTopic()
+        try expect(editor.surface.canvas.scene?.byID[addedID] == nil, "Branch hides children when folded")
+        editor.foldTopic()
+        try expect(editor.surface.canvas.scene?.byID[addedID] != nil, "Branch shows children after expanding")
+        try verifyFoldControl(editor: editor, branchID: branch.id)
+        editor.startRelationship()
+        editor.canvasSelected(addedID)
+        try expect(doc.workbook.sheets[0].relationships.count == 1, "Relationship tool inserts an edge")
+        let floatingID = try verifyGestures(editor: editor, document: doc, branchID: branch.id, childID: addedID, folder: folder)
+        let curvedID = try verifyAnnotations(editor: editor, document: doc, branchID: branch.id, folder: folder)
+        editor.fit()
+        let png = try editor.surface.canvas.export("png")
+        try expect(NSImage(data: png) != nil, "PNG export decodes")
+        try png.write(to: folder.appendingPathComponent("map-export.png"))
+        let pdf = try editor.surface.canvas.export("pdf")
+        try expect(PDFDocument(data: pdf)?.pageCount == 1, "PDF export has one page")
+        try pdf.write(to: folder.appendingPathComponent("map-export.pdf"))
+        let markdown = doc.workbook.markdown()
+        try expect(markdown.contains("备注已回读") && markdown.contains("# 会上待定"), "Markdown includes notes and second sheet")
+        try Data(markdown.utf8).write(to: folder.appendingPathComponent("map-export.md"))
+        let file = folder.appendingPathComponent("墨枝互通测试.xmind")
+        var didSave = false
+        var saveError: Error?
+        doc.save(to: file, ofType: type, for: .saveAsOperation) { error in
+            saveError = error
+            didSave = true
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while !didSave && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+        if let saveError { throw saveError }
+        try expect(didSave && !doc.isDocumentEdited, "Native atomic save marks document clean")
+        let reopened = try controller.makeDocument(withContentsOf: file, ofType: type) as? MindDocument
+        try expect(reopened?.workbook.topic(addedID, in: 0)?.noteText == "备注已回读", "Native saved file reopens")
+        try expect(reopened?.workbook.sheets[0].root.children("detached").contains(where: { $0.id == floatingID }) == true,
+                   "Double-clicked floating topic survives native save and reopen")
+        try expect(reopened?.workbook.sheets[0].root.rightTopicCount == doc.workbook.sheets[0].root.rightTopicCount,
+                   "Explicit branch sides survive native save and reopen")
+        let annotatedBranch = reopened?.workbook.topic(branch.id, in: 0)
+        try expect(annotatedBranch?.children("summary").count == 1 &&
+                   (annotatedBranch?["boundaries"] as? [MapObject])?.map(\.title) == ["上新分组"],
+                   "The inline boundary name and summary survive native save and reopen")
+        let curved = reopened?.workbook.sheets[0].relationships.first { $0.id == curvedID }
+        try expect(curved?.title == "依赖关系" && curved.flatMap { RelationshipControls.point(in: $0, at: 1) } != nil,
+                   "The inline relationship title and its control points survive save and reopen")
+        reopened?.close()
+        try verifyAutosaveAndExport(document: doc, editor: editor, file: file, topicID: addedID, folder: folder)
+
+        window.setContentSize(CGSize(width: 810, height: 480))
+        editor.surface.layoutSubtreeIfNeeded()
+        try expect(editor.surface.insertContent.frame.maxX < editor.surface.layoutChoice.frame.minX &&
+                   editor.surface.aiConnection.frame.maxX < editor.surface.share.frame.minX &&
+                   editor.surface.share.frame.maxX < editor.surface.bounds.maxX,
+                   "All toolbar groups fit in one row at the minimum window width")
+        editor.fit()
+        try capture(editor.surface, at: folder.appendingPathComponent("editor-narrow.png"))
+        doc.close()
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let large = folder.appendingPathComponent("large-3021.xmind")
+        let bigDocument = try controller.makeDocument(withContentsOf: large, ofType: type) as? MindDocument
+        bigDocument?.makeWindowControllers()
+        let bigEditor = bigDocument?.windowControllers.first as? EditorController
+        try expect(bigEditor?.surface.canvas.scene?.nodes.count == 3_021, "3,021 topics were placed in canvas")
+        let milliseconds = Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+        print("3,021 topics loaded and laid out in \(milliseconds) ms")
+        if let bigEditor, let scene = bigEditor.surface.canvas.scene,
+           let root = scene.byID[scene.rootID], let target = scene.nodes.first(where: { $0.parent == root.id }) {
+            let start = ProcessInfo.processInfo.systemUptime
+            bigEditor.canvasConnect(from: root.id, to: target.id)
+            let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000
+            try expect(bigEditor.surface.canvas.scene?.byID[root.id]?.displayText === root.displayText &&
+                       bigEditor.surface.canvas.scene?.relationships.count == 1,
+                       "Adding a relationship keeps the existing topic layout")
+            print(String(format: "Relationship inserted on a 3,021-topic map in %.1f ms", elapsed))
+            bigDocument?.history.undo()
+            try expect(bigEditor.surface.canvas.scene?.relationships.isEmpty == true,
+                       "Relationship-only undo updates the current map")
+        }
+        bigDocument?.close()
+    }
+
+    private static func verifyGestures(editor: EditorController, document: MindDocument, branchID: String,
+                                       childID: String, folder: URL) throws -> String {
+        let canvas = editor.surface.canvas
+        func settle() {
+            canvas.fit()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.19))
+        }
+        settle()
+        guard let initial = canvas.scene, let original = initial.byID[branchID] else {
+            throw Failure("Drag fixture lacks a branch")
+        }
+        let firstBlank = CGPoint(x: initial.bounds.midX - 30, y: initial.bounds.minY - 65)
+        try drag(canvas, node: branchID, to: firstBlank)
+        let float = document.workbook.sheets[0].root.children("detached").first { $0.id == branchID }
+        try expect(float?.children().contains(where: { $0.id == childID }) == true,
+                   "Drag to blank space detaches the whole subtree")
+        try expect(document.workbook.sheets[0].relationships.count == 1, "Detaching preserves relationships")
+        try expect(canvas.scene?.byID[branchID]?.color == original.color, "Detaching preserves branch color")
+        let firstPosition = float?["position"] as? [String: Double]
+        try expect(abs((firstPosition?["x"] ?? 1_000) - (firstBlank.x - original.rect.width / 2)) < 2,
+                   "Detached topic stays under the pointer")
+
+        settle()
+        guard let detached = canvas.scene else { throw Failure("Floating layout disappeared") }
+        let secondBlank = CGPoint(x: detached.bounds.midX + 18, y: detached.bounds.maxY + 57)
+        try drag(canvas, node: branchID, to: secondBlank)
+        let secondPosition = document.workbook.topic(branchID, in: 0)?["position"] as? [String: Double]
+        try expect(secondPosition != firstPosition, "Existing floating topic can be placed freely")
+
+        settle()
+        guard let anchorID = document.workbook.sheets[0].root.children().first?.id,
+              let anchor = canvas.scene?.byID[anchorID] else { throw Failure("Reorder fixture lacks an anchor") }
+        let gap = CGPoint(x: anchor.rect.midX, y: anchor.rect.minY - 7)
+        try drag(canvas, node: branchID, to: gap) {
+            try expect(editor.surface.status.stringValue.contains("插入到"), "The drop preview describes the gap")
+            try capture(editor.surface, at: folder.appendingPathComponent("interaction-drag.png"))
+        }
+        try expect(document.workbook.sheets[0].root.children().first?.id == branchID,
+                   "Dropping between topics magnetically reinserts as a sibling")
+
+        settle()
+        guard let scene = canvas.scene, let root = scene.byID[scene.rootID], scene.layout == .balanced else {
+            throw Failure("Side-change fixture lacks its root")
+        }
+        let split = document.workbook.sheets[0].root.rightTopicCount
+        let leftPort = CGPoint(x: root.rect.minX + root.rect.width / 5, y: root.rect.midY)
+        try drag(canvas, node: branchID, to: leftPort)
+        try expect(document.workbook.sheets[0].root.rightTopicCount == split - 1 &&
+                   canvas.scene?.byID[branchID]?.direction == .left,
+                   "Dropping on the other half of the root changes the branch side")
+        document.history.undo()
+        try expect(canvas.scene?.byID[branchID]?.direction == .right, "Undo restores real branch membership")
+        document.history.redo()
+        try expect(canvas.scene?.byID[branchID]?.direction == .left, "Redo reapplies the branch move")
+
+        settle()
+        guard let final = canvas.scene else { throw Failure("Double-click fixture missing") }
+        let doublePoint = CGPoint(x: final.bounds.midX + 14, y: final.bounds.maxY + 58)
+        let inView = fittedPoint(doublePoint, in: canvas)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: inView, in: canvas, clicks: 2))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: inView, in: canvas, clicks: 2))
+        let floatingID = editor.activeTopicID
+        try expect(document.workbook.sheets[0].root.children("detached").first?.id == floatingID &&
+                   inlineField(in: editor) == nil,
+                   "Double-clicking blank space creates and selects a floating topic without editing")
+        guard let window = editor.window,
+              let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, characters: "q",
+                                         charactersIgnoringModifiers: "q", isARepeat: false, keyCode: 12) else {
+            throw Failure("Could not create keyboard event")
+        }
+        let priorZoom = canvas.zoom
+        canvas.keyDown(with: key)
+        editor.commitPending()
+        try expect(document.workbook.topic(floatingID, in: 0)?.title == "q", "Typing on a selected node edits it directly")
+        try expect(abs(canvas.zoom - priorZoom) < 0.001, "Inline edit keeps current zoom")
+        return floatingID
+    }
+
+    private static func verifyRootFolding(at folder: URL) throws {
+        let controller = NSDocumentController.shared
+        guard let document = try controller.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let editor = document.windowControllers.first as? EditorController, let window = editor.window else {
+            throw Failure("Could not open the grouped folding fixture")
+        }
+        defer { document.close() }
+        window.makeKeyAndOrderFront(nil)
+        var root = document.workbook.sheets[0].root
+        var branch = newTopic("分支主题 1")
+        branch.setChildren([newTopic("下一级主题")])
+        root.setRootBranches([branch, newTopic("分支主题 2"), newTopic("分支主题 3")], rightCount: 2)
+        for layout in MapLayout.allCases {
+            root["structureClass"] = layout.rawValue
+            document.change("折叠验收样本") { workbook in
+                workbook.sheets[0]["rootTopic"] = root
+                return true
+            }
+            try verifyFoldControl(editor: editor, branchID: root.id, captureAt: layout == .balanced ? folder : nil)
+        }
+    }
+
+    private static func verifyInsertedAssets(at folder: URL) throws {
+        let controller = NSDocumentController.shared
+        guard let document = try controller.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let editor = document.windowControllers.first as? EditorController, let window = editor.window else {
+            throw Failure("Could not open the assets fixture")
+        }
+        defer { document.close() }
+        window.makeKeyAndOrderFront(nil)
+        let rootID = document.workbook.sheets[0].root.id
+        let fixture = NSImage(size: CGSize(width: 420, height: 250), flipped: true) { rect in
+            MapColors.tint[1].setFill()
+            rect.fill()
+            MapColors.root.setFill()
+            NSBezierPath(roundedRect: CGRect(x: 96, y: 58, width: 228, height: 134), xRadius: 22, yRadius: 22).fill()
+            return true
+        }
+        guard let tiff = fixture.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw Failure("Could not generate the test image")
+        }
+        let sourceFolder = folder.appendingPathComponent("insert-source-" + mapID(), isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sourceFolder) }
+        let imageURL = sourceFolder.appendingPathComponent("验证图片.png")
+        let fileURL = sourceFolder.appendingPathComponent("验证 附件.txt")
+        let content = Data("内嵌附件原始内容".utf8)
+        try png.write(to: imageURL)
+        try content.write(to: fileURL)
+        editor.canvasImportFiles([imageURL, fileURL], topic: rootID, at: nil)
+        let deadline = Date().addingTimeInterval(5)
+        while document.workbook.embeddedAssets.count < 2 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        let root = document.workbook.sheets[0].root
+        guard let image = root.imagePath, let child = root.children().first, let attachment = child.attachmentPath,
+              let visible = editor.surface.canvas.scene?.byID[rootID] else {
+            throw Failure("Import did not place image and attachment on the map. \(editor.surface.status.stringValue)")
+        }
+        try expect(visible.image != nil && visible.imageSize.width > 200 && child.title == "验证 附件.txt",
+                   "Inserted image has a readable preview and attachment displays its original name")
+        try expect(editor.canvasMenu(for: child.id).items.contains { $0.title == "打开附件" },
+                   "The attachment is actionable from the canvas")
+        try FileManager.default.removeItem(at: imageURL)
+        try FileManager.default.removeItem(at: fileURL)
+        let file = try document.materializeAttachment(at: attachment)
+        try expect(file.lastPathComponent == child.title && (try Data(contentsOf: file)) == content,
+                   "The original name and bytes can be recovered without the source file")
+        editor.surface.canvas.fit()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.19))
+        try capture(editor.surface, at: folder.appendingPathComponent("assets-preview.png"))
+        let archive = try document.data(ofType: type)
+        try archive.write(to: folder.appendingPathComponent("图片与附件验收.xmind"))
+        let zip = try ZipArchive(archive)
+        let manifest = try zip.read("manifest.json", limit: 40_000)
+        let manifestRecord = manifest.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? MapObject }
+        let entries = manifestRecord?["file-entries"] as? MapObject
+        try expect(entries?[image] != nil && entries?[attachment] != nil, "Modern manifest lists both assets")
+        var reopened = Workbook()
+        let container = try XMindFile(data: archive, workbook: &reopened)
+        try expect(reopened.sheets[0].root.imagePath == image && container.imageData(at: image) == png &&
+                   (try container.attachmentData(at: attachment)) == content, "Images and attachments round-trip without their originals")
+        _ = reopened.remove(child.id, in: 0)
+        let withoutAttachment = try ZipArchive(container.encode(reopened))
+        try expect(!withoutAttachment.names.contains(attachment), "A removed embedded file is pruned on saving a reopened document")
+        document.history.undo()
+        try expect(document.workbook.embeddedAssets.isEmpty && document.workbook.sheets[0].root.imagePath == nil,
+                   "One undo removes the entire import and its assets")
+        document.history.redo()
+        try expect(document.workbook.embeddedAssets.count == 2 && document.workbook.sheets[0].root.imagePath == image,
+                   "Redo restores the image and attachment together")
+        try verifyImageResizing(editor, document: document, rootID: rootID, at: folder)
+        editor.canvasImportFiles([file], topic: nil, at: CGPoint(x: 280, y: 170))
+        let floatingDeadline = Date().addingTimeInterval(5)
+        while document.workbook.sheets[0].root.children("detached").isEmpty && Date() < floatingDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        let floating = document.workbook.sheets[0].root.children("detached").first
+        try expect(floating?.attachmentPath != nil && floating?["position"] != nil,
+                   "Dropping an attachment on blank canvas creates a positioned floating topic")
+        document.history.undo()
+
+        let largeURL = sourceFolder.appendingPathComponent("较大的安装包.dmg")
+        try content.write(to: largeURL)
+        let handle = try FileHandle(forWritingTo: largeURL)
+        let size = 340_000_000
+        try handle.truncate(atOffset: UInt64(size))
+        try handle.close()
+        let large = try ImportedAsset.read(largeURL, as: .file)
+        try FileManager.default.removeItem(at: largeURL)
+        try expect(large.asset.data.count == size && large.asset.data.prefix(content.count) == content,
+                   "An attachment the size of the reference installer keeps an independent file-backed copy")
+
+        let old = try Data(contentsOf: folder.appendingPathComponent("legacy-original.xmind"))
+        var legacy = Workbook()
+        let original = try XMindFile(data: old, workbook: &legacy)
+        let oldRootID = legacy.sheets[0].root.id
+        let resizedImage = document.workbook.sheets[0].root["image"] as? MapObject
+        legacy.embeddedAssets = document.workbook.embeddedAssets
+        legacy.edit(oldRootID, in: 0) { $0["image"] = resizedImage }
+        legacy.insert([child], after: oldRootID, in: 0, sibling: false)
+        let updated = try original.encode(legacy)
+        let updatedZip = try ZipArchive(updated)
+        let legacyManifest = try updatedZip.read("META-INF/manifest.xml", limit: 40_000).flatMap { String(data: $0, encoding: .utf8) }
+        var oldReopened = Workbook()
+        let oldContainer = try XMindFile(data: updated, workbook: &oldReopened)
+        let legacyImage = oldReopened.sheets[0].root["image"] as? MapObject
+        try expect(oldContainer.isLegacy && oldReopened.sheets[0].root.imagePath == image &&
+                   legacyImage?["width"] as? Double == resizedImage?["width"] as? Double &&
+                   legacyImage?["height"] as? Double == resizedImage?["height"] as? Double &&
+                   oldReopened.topic(child.id, in: 0)?.attachmentPath == attachment &&
+                   legacyManifest?.contains(image) == true && legacyManifest?.contains(attachment) == true &&
+                   oldContainer.imageData(at: image) == png && (try oldContainer.attachmentData(at: attachment)) == content,
+                   "Legacy XMind keeps its XML format and both embedded files")
+    }
+
+    private static func verifyImageResizing(_ editor: EditorController, document: MindDocument, rootID: String,
+                                            at folder: URL) throws {
+        let canvas = editor.surface.canvas
+        canvas.fit()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        guard let node = canvas.scene?.byID[rootID], let picture = node.imageRect else {
+            throw Failure("Could not locate the fitted image")
+        }
+        try expect(node.rect.contains(picture) && picture.maxY + 6 < node.titleRect.minY,
+                   "The image renders above the title within the topic")
+
+        func visibleImage() throws -> CGRect {
+            guard let frame = canvas.displayedImageFrame(for: rootID) else { throw Failure("The image should be visible") }
+            return frame
+        }
+        func selectImage() throws {
+            let frame = try visibleImage()
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: center, in: canvas))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: center, in: canvas))
+            try expect(canvas.selectedImageID == rootID, "A click selects the image independently of its topic")
+        }
+
+        let initial = try visibleImage()
+        let initialRecord = document.workbook.sheets[0].root["image"] as? MapObject
+        try selectImage()
+        let bottomRight = CGPoint(x: initial.maxX, y: initial.maxY)
+        let outward = CGPoint(x: bottomRight.x + initial.width * 0.65, y: bottomRight.y + initial.height * 0.65)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: bottomRight, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: outward, in: canvas))
+        let preview = try visibleImage()
+        try expect(abs(preview.width / initial.width - 1.65) < 0.01 &&
+                   abs(preview.height / initial.height - 1.65) < 0.01 &&
+                   abs(preview.minX - initial.minX) < 1 && abs(preview.minY - initial.minY) < 1 &&
+                   (document.workbook.sheets[0].root["image"] as? MapObject)?["width"] as? Double == initialRecord?["width"] as? Double,
+                   "Dragging scales proportionally, anchors the opposite corner, and previews before saving")
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: outward, in: canvas))
+        try expect(canvas.scene?.byID[rootID]?.imageSize.width ?? 0 > 400 && document.history.undoActionName == "调整图片大小" &&
+                   abs((try visibleImage()).width - preview.width) < 0.5,
+                   "Releasing a drag commits exactly the previewed size as one undo action")
+        try capture(editor.surface, at: folder.appendingPathComponent("image-resizing-light.png"))
+
+        let resized = document.workbook.sheets[0].root["image"] as? MapObject
+        let archive = try document.data(ofType: type)
+        var reopened = Workbook()
+        let container = try XMindFile(data: archive, workbook: &reopened)
+        let record = reopened.sheets[0].root["image"] as? MapObject
+        let imagePath = node.topic.imagePath ?? ""
+        try expect(record?["width"] as? Double == resized?["width"] as? Double &&
+                   record?["height"] as? Double == resized?["height"] as? Double &&
+                   container.imageData(at: imagePath) == document.workbook.embeddedAssets[imagePath]?.data,
+                   "Saved XMind restores the resized dimensions and has the same original image bytes")
+
+        canvas.zoomBy(0.65)
+        let enlarged = try visibleImage()
+        let topLeft = enlarged.origin
+        let inward = CGPoint(x: topLeft.x + enlarged.width * 0.55, y: topLeft.y + enlarged.height * 0.55)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: topLeft, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: inward, in: canvas))
+        let smaller = try visibleImage()
+        try expect(abs(smaller.width / enlarged.width - 0.45) < 0.01 &&
+                   abs(smaller.maxX - enlarged.maxX) < 1 && abs(smaller.maxY - enlarged.maxY) < 1,
+                   "The other corner shrinks the image smoothly at a different canvas zoom")
+        guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                            windowNumber: canvas.window?.windowNumber ?? 0, context: nil,
+                                            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                            isARepeat: false, keyCode: 53) else { throw Failure("Cannot send Escape") }
+        canvas.keyDown(with: escape)
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: inward, in: canvas))
+        try expect((try visibleImage()) == enlarged && canvas.selectedImageID == nil,
+                   "Escape cancels a resize and restores the original viewport")
+        try selectImage()
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: topLeft, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: inward, in: canvas))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: inward, in: canvas))
+        try expect(abs((try visibleImage()).width - smaller.width) < 0.5,
+                   "Releasing the upper-left handle commits the reduced size")
+        document.history.undo()
+        try expect((document.workbook.sheets[0].root["image"] as? MapObject)?["width"] as? Double == resized?["width"] as? Double,
+                   "Undo restores the previous size")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        try selectImage()
+        let boundsBefore = try visibleImage()
+        let corner = CGPoint(x: boundsBefore.maxX, y: boundsBefore.maxY)
+        let farIn = CGPoint(x: corner.x - boundsBefore.width * 3, y: corner.y - boundsBefore.height * 3)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: corner, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: farIn, in: canvas))
+        let minimum = try visibleImage()
+        try expect(abs(minimum.width / canvas.zoom - node.widthWithoutImage) < 0.5,
+                   "Image shrinking stops at the topic's width without its image")
+        canvas.keyDown(with: escape)
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: farIn, in: canvas))
+        try selectImage()
+        let farOut = CGPoint(x: corner.x + 6_000, y: corner.y + 6_000)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: corner, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: farOut, in: canvas))
+        let maximum = try visibleImage()
+        try expect(canvas.bounds.insetBy(dx: 12, dy: 12).contains(maximum) && maximum.width > boundsBefore.width,
+                   "The largest image fits inside the actual canvas, even if the pointer crosses the window edge")
+        canvas.keyDown(with: escape)
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: farOut, in: canvas))
+        try selectImage()
+        let oldAppearance = NSApp.appearance
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        defer { NSApp.appearance = oldAppearance }
+        try capture(editor.surface, at: folder.appendingPathComponent("image-resizing-dark.png"))
+
+        editor.canvasPerformed(.delete)
+        try expect(document.workbook.sheets[0].root.imagePath == nil &&
+                   !document.workbook.sheets[0].root.children().isEmpty && canvas.selectedImageID == nil,
+                   "Deletion while the image is selected removes only the picture")
+        document.history.undo()
+        try expect((document.workbook.sheets[0].root["image"] as? MapObject)?["width"] as? Double == resized?["width"] as? Double,
+                   "Undo restores a removed image at its resized dimensions")
+    }
+
+    private static func verifyMCPTransaction() throws {
+        guard let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let editor = document.windowControllers.first as? EditorController else { throw Failure("Cannot open MCP fixture") }
+        defer { document.close() }
+        let root = document.workbook.sheets[0].root
+        var response: MapObject?
+        let operations: [MapObject] = [
+            ["op": "update_topic", "topicId": root.id, "title": "AI 编辑验收"],
+            ["op": "add_topic", "title": "计划", "ref": "plan"],
+            ["op": "add_topic", "title": "检查", "parentId": "$plan"]
+        ]
+        MCPDocuments.handle(["tool": "mozhi_edit_map", "arguments": ["documentId": document.mcpID, "operations": operations]]) { response = $0 }
+        guard let result = response?["result"] as? MapObject, let refs = result["refs"] as? [String: String],
+              let plan = refs["plan"] else { throw Failure("MCP batch failed: \(String(describing: response))") }
+        try expect(editor.surface.canvas.scene?.byID[plan]?.topic.children().first?.title == "检查" &&
+                   editor.surface.canvas.scene?.byID[root.id]?.topic.title == "AI 编辑验收",
+                   "MCP edits the live AppKit canvas and resolves references between operations")
+        try expect(document.history.undoActionName == "AI 批量编辑", "A successful batch creates one undo entry")
+        document.history.undo()
+        try expect(editor.surface.canvas.scene?.byID[plan] == nil && document.workbook.sheets[0].root.title == root.title,
+                   "Undo restores the entire batch and updates the visible canvas")
+    }
+
+    private static func verifyFoldControl(editor: EditorController, branchID: String, captureAt folder: URL? = nil) throws {
+        let canvas = editor.surface.canvas
+        func settle() {
+            canvas.fit()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.19))
+        }
+        func click(_ point: CGPoint) {
+            let location = fittedPoint(point, in: canvas)
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: location, in: canvas))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: location, in: canvas))
+        }
+        func midpoint(_ edge: MapScene.Edge, parent: MapScene.Node, in scene: MapScene) -> CGPoint {
+            let ends = edge.endpoints(from: parent.rect, to: edge.to.flatMap { scene.byID[$0]?.rect })
+            return CGPoint(x: (ends.start.x + ends.end.x) / 2, y: (ends.start.y + ends.end.y) / 2)
+        }
+
+        settle()
+        guard let scene = canvas.scene, let parent = scene.byID[branchID],
+              case .branch(let anchor) = scene.foldAnchors[branchID] else {
+            throw Failure("The expanded topic lacks a fold anchor")
+        }
+        let children = parent.topic.children().map(\.id)
+        let connectors = scene.edges.filter { $0.from == branchID }
+        let sharedStem = children.count > 1 && !(scene.layout == .timeline && branchID == scene.rootID)
+        try expect(!sharedStem || anchor.to == nil, "A group of sibling branches uses its shared stem as the anchor")
+
+        let onTopic = fittedPoint(CGPoint(x: parent.rect.midX, y: parent.rect.midY), in: canvas)
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: onTopic, in: canvas))
+        try expect(canvas.visibleFoldCenter == nil, "Hovering the topic itself leaves the fold control hidden")
+        let center = midpoint(anchor, parent: parent, in: scene)
+        for edge in connectors {
+            let onLine = fittedPoint(midpoint(edge, parent: parent, in: scene), in: canvas)
+            canvas.mouseMoved(with: mouse(.mouseMoved, at: onLine, in: canvas))
+            guard let visible = canvas.visibleFoldCenter else { throw Failure("No control when hovering a branch connector") }
+            try expect(hypot(visible.x - center.x, visible.y - center.y) < 0.1,
+                       "Hovering different child connectors always reveals the same fold control")
+        }
+
+        if let folder { try capture(canvas, at: folder.appendingPathComponent("expanded-branches.png")) }
+        click(center)
+        guard let folded = canvas.scene, let topic = folded.byID[branchID] else {
+            throw Failure("The folded topic disappeared")
+        }
+        try expect(topic.folded && topic.childCount == children.count && children.allSatisfy { folded.byID[$0] == nil } &&
+                   !folded.edges.contains(where: { $0.from == branchID }) && canvas.visibleFoldCenter == nil,
+                   "One click hides every child connector, leaving the correct direct child count")
+        settle()
+        guard let badge = canvas.foldedBadgeFrame(for: branchID) else { throw Failure("No clickable count badge") }
+        try expect(!badge.intersects(topic.rect), "The count badge is outside the collapsed topic")
+        if let folder { try capture(canvas, at: folder.appendingPathComponent("collapsed-count.png")) }
+        click(CGPoint(x: badge.midX, y: badge.midY))
+        try expect(children.allSatisfy { canvas.scene?.byID[$0] != nil } && canvas.foldedBadgeFrame(for: branchID) == nil,
+                   "Clicking the count opens every child and removes the badge")
+    }
+
+    private static func verifyAIClipboard(in surface: EditorSurface, window: NSWindow, folder: URL) throws {
+        guard let app = NSApp.delegate as? MozhiDelegate, let binary = Bundle.main.executableURL?.path else {
+            throw Failure("The application or MCP executable could not be located")
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let originalAppearance = NSApp.appearance
+        let originalSize = surface.bounds.size
+        defer {
+            NSApp.appearance = originalAppearance
+            window.setContentSize(originalSize)
+            surface.layoutSubtreeIfNeeded()
+        }
+        let menu = app.aiConnectionMenu(in: surface, pasteboard: board)
+        let items = menu.items.filter { !$0.isSeparatorItem }
+        try expect(surface.aiConnection.target === app &&
+                   surface.aiConnection.action == #selector(MozhiDelegate.showAIConnectionMenu(_:)) &&
+                   surface.aiConnection.imagePosition == .imageOnly && surface.aiConnection.image?.isTemplate == true &&
+                   NSApp.mainMenu?.items.contains(where: { $0.submenu?.title == "AI 连接" }) == false &&
+                   items.map(\.title) == ["允许本地 AI 控制", "复制 MCP 配置（JSON）", "复制 Codex 添加命令"] &&
+                   items.first?.state == (MCPDocuments.enabled ? .on : .off),
+                   "The AI connection icon opens the clipboard actions from the toolbar")
+
+        func copy(_ item: NSMenuItem, expecting message: String) throws -> String {
+            guard let action = item.action, NSApp.sendAction(action, to: item.target, from: item),
+                  let text = board.string(forType: .string), let status = surface.activeClipboardFeedback else {
+                throw Failure("The copy action did not deliver text and feedback")
+            }
+            try expect(status.message == message && surface.bounds.contains(status.frame) && status.frame.minY > surface.aiConnection.frame.maxY,
+                       "Copy confirmation is visible below the toolbar and inside the current window")
+            return text
+        }
+
+        NSApp.appearance = NSAppearance(named: .aqua)
+        let config = try copy(items[1], expecting: "已复制 MCP 配置")
+        let root = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? MapObject
+        let servers = root?["mcpServers"] as? [String: MapObject]
+        try expect(servers?["mozhi"]?["command"] as? String == binary && servers?["mozhi"]?["args"] as? [String] == ["--mcp"],
+                   "The copied JSON points to this application’s MCP executable")
+        try capture(surface, at: folder.appendingPathComponent("mcp-copy-light.png"))
+
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        window.setContentSize(CGSize(width: 810, height: 480))
+        surface.layoutSubtreeIfNeeded()
+        let command = try copy(items[2], expecting: "已复制 Codex 添加命令")
+        let quoted = "'" + binary.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        try expect(command == "codex mcp add mozhi -- \(quoted) --mcp", "The Codex action copies the shell command with a quoted path")
+        try capture(surface, at: folder.appendingPathComponent("codex-copy-dark.png"))
+        RunLoop.main.run(until: Date().addingTimeInterval(2.55))
+        try expect(surface.activeClipboardFeedback == nil, "The confirmation dismisses automatically")
+    }
+
+    private static func verifyAutosaveAndExport(document: MindDocument, editor: EditorController, file: URL,
+                                                topicID: String, folder: URL) throws {
+        func waitForAutosave() {
+            let deadline = Date().addingTimeInterval(9)
+            while document.hasUnautosavedChanges && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            }
+        }
+        let shareMenu = editor.shareMenu()
+        guard let save = shareMenu.items.first, let saveAction = save.action else { throw Failure("The share menu lacks Save") }
+        try expect(save.title == "保存" && save.keyEquivalent == "s" && shareMenu.items.count == 6,
+                   "The share menu offers Save first and keeps all four export formats")
+        let manualTitle = "从分享菜单保存"
+        editor.canvasRename(topicID, to: manualTitle)
+        try expect(NSApp.sendAction(saveAction, to: save.target, from: save), "Save in the share menu invokes the native document action")
+        let saveDeadline = Date().addingTimeInterval(2)
+        while document.isDocumentEdited && Date() < saveDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        var saved = Workbook()
+        _ = try XMindFile(data: Data(contentsOf: file), workbook: &saved)
+        try expect(!document.isDocumentEdited && saved.topic(topicID, in: 0)?.title == manualTitle,
+                   "Saving from the share menu immediately persists a named document")
+        let changedTitle = "自动保存内容"
+        editor.canvasRename(topicID, to: changedTitle)
+        waitForAutosave()
+        _ = try XMindFile(data: Data(contentsOf: file), workbook: &saved)
+        try expect(saved.topic(topicID, in: 0)?.title == changedTitle, "A named document persists edits without a manual save")
+
+        let copyURL = folder.appendingPathComponent("自动保存副本.xmind")
+        var completed = false
+        var exportError: Error?
+        document.exportCopy(to: copyURL) { error in
+            exportError = error
+            completed = true
+        }
+        let exportDeadline = Date().addingTimeInterval(4)
+        while !completed && Date() < exportDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        if let exportError { throw exportError }
+        try expect(completed && document.fileURL == file, "Export keeps the named document at its current path")
+        var exported = Workbook()
+        _ = try XMindFile(data: Data(contentsOf: copyURL), workbook: &exported)
+        try expect(exported.sheets.map(\.title) == document.workbook.sheets.map(\.title) &&
+                   exported.topic(topicID, in: 0)?.title == changedTitle,
+                   "The XMind copy preserves every canvas and the latest editor data")
+        var refusedOriginal = false
+        document.exportCopy(to: file) { refusedOriginal = $0 != nil }
+        try expect(refusedOriginal, "Export does not overwrite the original open document")
+
+        func rename(_ name: String) throws -> Error? {
+            var completed = false
+            var result: Error?
+            document.renameFile(to: name) { result = $0; completed = true }
+            let deadline = Date().addingTimeInterval(4)
+            while !completed && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            try expect(completed, "File renaming completed for \(name)")
+            return result
+        }
+        let conflict = try rename(copyURL.deletingPathExtension().lastPathComponent)
+        try expect(conflict != nil && document.fileURL == file, "Renaming preserves a file that already has the requested name")
+        let newName = "改名后自动保存-" + UUID().uuidString.prefix(8)
+        if let error = try rename(String(newName)) { throw error }
+        let renamed = folder.appendingPathComponent(newName + ".xmind")
+        try expect(document.fileURL?.path == renamed.path && !FileManager.default.fileExists(atPath: file.path),
+                   "Renaming moves the existing file and updates the document URL")
+        editor.canvasRename(topicID, to: "改名后继续编辑")
+        waitForAutosave()
+        _ = try XMindFile(data: Data(contentsOf: renamed), workbook: &saved)
+        try expect(saved.topic(topicID, in: 0)?.title == "改名后继续编辑" &&
+                   !FileManager.default.fileExists(atPath: file.path),
+                   "Subsequent autosaves write to the renamed file")
+    }
+
+    private static func verifyAnnotations(editor: EditorController, document: MindDocument, branchID: String,
+                                          folder: URL) throws -> String {
+        let canvas = editor.surface.canvas
+        let nodes = document.workbook.topic(branchID, in: 0)?.children().prefix(2).map(\.id) ?? []
+        guard nodes.count == 2 else { throw Failure("Annotation fixture lacks sibling topics") }
+        func settle() {
+            canvas.fit()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.19))
+        }
+        func selectSiblings(fromBoundary: Bool = false, sendDragEvent: Bool = true) throws {
+            settle()
+            guard let a = canvas.scene?.byID[nodes[0]], let b = canvas.scene?.byID[nodes[1]] else {
+                throw Failure("Annotation fixture nodes aren't visible")
+            }
+            let area = a.rect.union(b.rect)
+            let expandedStart = CGPoint(x: area.minX - 19, y: area.minY - 12)
+            let actualStart = fromBoundary ? CGPoint(x: area.minX - 13, y: area.minY - 9) : expandedStart
+            let first = fittedPoint(actualStart, in: canvas)
+            let last = fittedPoint(CGPoint(x: area.maxX + 3, y: area.maxY + 3), in: canvas)
+            try expect(canvas.bounds.contains(first) && canvas.bounds.contains(last), "Selection fixture uses visible canvas")
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: first, in: canvas))
+            if sendDragEvent { canvas.mouseDragged(with: mouse(.leftMouseDragged, at: last, in: canvas)) }
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: last, in: canvas))
+            try expect(editor.activeTopicIDs == Set(nodes), "Marquee selects the two visible siblings")
+        }
+
+        editor.canvasSelected(nodes[0])
+        editor.surface.relation.performClick(nil)
+        try expect(canvas.isLinking && canvas.relationStart == nodes[0], "Relationship tool activates from one selected topic")
+        try selectSiblings(sendDragEvent: false)
+        try expect(!canvas.isLinking, "A blank-space drag takes over the selection even with link mode active")
+        if let second = canvas.scene?.byID[nodes[1]] {
+            let point = fittedPoint(CGPoint(x: second.rect.midX, y: second.rect.midY), in: canvas)
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: point, in: canvas, modifiers: [.command]))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: point, in: canvas, modifiers: [.command]))
+            try expect(editor.activeTopicIDs == [nodes[0]], "Command-click toggles a selected topic")
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: point, in: canvas, modifiers: [.shift]))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: point, in: canvas, modifiers: [.shift]))
+            try expect(editor.activeTopicIDs == Set(nodes), "Shift-click adds a topic")
+        }
+        editor.surface.summary.performClick(nil)
+        let summary = document.workbook.topic(branchID, in: 0)?.children("summary").first
+        try expect(summary?.title == "概要" && editor.activeTopicID == summary?.id &&
+                   inlineField(in: editor) == nil && canvas.scene?.summaryBrackets.count == 1,
+                   "Summary command attaches a bracket and selects its editable topic")
+
+        try selectSiblings()
+        editor.surface.boundary.performClick(nil)
+        guard let boundary = canvas.scene?.boundaries.first, let field = inlineField(in: editor),
+              let window = editor.window, let input = field.currentEditor() as? NSTextView else {
+            throw Failure("The new boundary should open a focused inline name field")
+        }
+        try expect(canvas.scene?.boundaries.count == 1 && editor.activeTopicIDs.isEmpty &&
+                   canvas.selectedAnnotation == boundary.selection && window.attachedSheet == nil,
+                   "Adding a boundary encloses the sibling range and uses the canvas editor")
+        let emptyWidth = field.frame.width, leading = field.frame.minX
+        input.insertText("逐字输入时外框标题同步伸展", replacementRange: input.selectedRange())
+        let expandedWidth = field.frame.width
+        try expect(!field.isBezeled && !field.drawsBackground && expandedWidth > emptyWidth + 50 &&
+                   abs(field.frame.minX - leading) < 1 && window.firstResponder === input && canvas.scene?.boundaries.first?.title == "",
+                   "Typing grows the attached boundary label while keeping the caret and document draft")
+        input.insertText("  上新分组  ", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        try expect(field.frame.width < expandedWidth, "Replacing boundary text with a shorter name shrinks it before Return")
+        try expect(canvas.control(field, textView: input, doCommandBy: NSSelectorFromString("insertNewline:")),
+                   "Return commits the name field")
+        try expect(inlineField(in: editor) == nil && canvas.scene?.boundaries.first?.title == "上新分组",
+                   "The committed name appears above the boundary")
+        document.history.undo()
+        try expect(canvas.scene?.boundaries.first?.title.isEmpty == true, "Undo clears the new name")
+        document.history.redo()
+        try expect(canvas.scene?.boundaries.first?.title == "上新分组", "Redo restores the name")
+
+        settle()
+        let caption = fittedPoint(CGPoint(x: boundary.titleRect.minX + 6, y: boundary.titleRect.midY), in: canvas)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: caption, in: canvas, clicks: 2))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: caption, in: canvas, clicks: 2))
+        guard let reopenedField = inlineField(in: editor), let reopenedInput = reopenedField.currentEditor() as? NSTextView else {
+            throw Failure("Double-clicking a boundary name should edit it in place")
+        }
+        try expect(reopenedInput.string == "上新分组", "The existing name is available when editing")
+        reopenedInput.string = "取消这次修改"
+        try expect(canvas.control(reopenedField, textView: reopenedInput, doCommandBy: NSSelectorFromString("cancelOperation:")),
+                   "Escape exits the name field")
+        try expect(inlineField(in: editor) == nil && canvas.scene?.boundaries.first?.title == "上新分组",
+                   "Cancel preserves the prior boundary name")
+
+        try selectSiblings(fromBoundary: true)
+        try expect(canvas.selectedAnnotation == nil, "Dragging from an unselected boundary starts marquee selection")
+        editor.canvasSelectionChanged([], primary: nil)
+        editor.surface.relation.performClick(nil)
+        try expect(canvas.isLinking && canvas.relationStart == nil, "Relationship tool activates before selecting a source")
+        guard let source = canvas.scene?.byID[nodes[0]], let target = canvas.scene?.byID[nodes[1]] else {
+            throw Failure("Relationship gesture topics are missing")
+        }
+        let start = fittedPoint(CGPoint(x: source.rect.midX, y: source.rect.midY), in: canvas)
+        let end = fittedPoint(CGPoint(x: target.rect.midX, y: target.rect.midY), in: canvas)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: start, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: end, in: canvas))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: end, in: canvas))
+        try expect(!canvas.isLinking, "Link draft commits on drag release")
+        guard let record = document.workbook.sheets[0].relationships.first(where: {
+            Set([$0["end1Id"] as? String ?? "", $0["end2Id"] as? String ?? ""]) == Set(nodes)
+        }) else { throw Failure("Relationship command did not link the selection") }
+        let id = record.id
+        try expect(canvas.selectedAnnotation == .relationship(id), "New relationship exposes its editing handles")
+        func curve() throws -> RelationshipCurve {
+            guard let scene = canvas.scene,
+                  let record = scene.relationships.first(where: { $0.id == id }),
+                  let from = scene.byID[record["end1Id"] as? String ?? ""],
+                  let to = scene.byID[record["end2Id"] as? String ?? ""] else {
+                throw Failure("Relationship endpoints have disappeared")
+            }
+            return RelationshipCurve(record: record, from: from, to: to)
+        }
+        func dragHandle(at current: CGPoint, offset: CGPoint) {
+            let start = fittedPoint(current, in: canvas)
+            let end = fittedPoint(CGPoint(x: current.x + offset.x, y: current.y + offset.y), in: canvas)
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: start, in: canvas))
+            canvas.mouseDragged(with: mouse(.leftMouseDragged, at: end, in: canvas))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: end, in: canvas))
+        }
+        settle()
+        let initial = try curve()
+        dragHandle(at: initial.first, offset: CGPoint(x: 22, y: -29))
+        let firstMoved = try curve()
+        try expect(abs(firstMoved.first.x - initial.first.x - 22) < 2 &&
+                   abs(firstMoved.first.y - initial.first.y + 29) < 2 && firstMoved.second == initial.second,
+                   "First control handle moves independently")
+        settle()
+        dragHandle(at: firstMoved.second, offset: CGPoint(x: 34, y: 20))
+        let bothMoved = try curve()
+        try expect(abs(bothMoved.second.x - initial.second.x - 34) < 2 && bothMoved.first == firstMoved.first,
+                   "Second control handle moves independently")
+        document.history.undo()
+        let undone = try curve()
+        try expect(undone.controls == firstMoved.controls, "Relationship shape changes are undoable")
+        document.history.redo()
+        let redone = try curve()
+        try expect(redone.controls == bothMoved.controls, "Relationship shape changes can be redone")
+        settle()
+        let middle = fittedPoint(redone.point(at: 0.5), in: canvas)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: middle, in: canvas, clicks: 2))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: middle, in: canvas, clicks: 2))
+        guard let relationField = inlineField(in: editor), let relationInput = relationField.currentEditor() as? NSTextView else {
+            throw Failure("Double-clicking the relationship did not enter inline editing")
+        }
+        let midpoint = relationField.frame.midX, nameWidth = relationField.frame.width
+        relationInput.insertText("直接在关联线中间输入名称", replacementRange: relationInput.selectedRange())
+        try expect(window.attachedSheet == nil && relationField.frame.width > nameWidth + 50 &&
+                   abs(relationField.frame.midX - midpoint) < 1 &&
+                   document.workbook.sheets[0].relationships.first { $0.id == id }?.title == "",
+                   "The relationship label grows around its center during inline editing")
+        _ = canvas.control(relationField, textView: relationInput, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        try expect(inlineField(in: editor) == nil && canvas.scene?.relationships.first { $0.id == id }?.title == "",
+                   "Escape discards the relationship draft")
+        canvas.keyDown(with: key(.keyDown, "\r", code: 36, in: window))
+        guard let confirmedField = inlineField(in: editor), let confirmedInput = confirmedField.currentEditor() as? NSTextView else {
+            throw Failure("Return did not reopen the relationship label editor")
+        }
+        confirmedInput.insertText("依赖关系", replacementRange: confirmedInput.selectedRange())
+        _ = canvas.control(confirmedField, textView: confirmedInput, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        try expect(canvas.scene?.relationships.first { $0.id == id }?.title == "依赖关系" && inlineField(in: editor) == nil,
+                   "Return commits the relationship name in place")
+        try expect(try curve().controls == redone.controls, "Renaming preserves the curve geometry")
+        try capture(editor.surface, at: folder.appendingPathComponent("annotations-preview.png"))
+        return id
+    }
+
+    private static func inlineField(in editor: EditorController) -> NSTextField? {
+        editor.surface.canvas.subviews.compactMap { $0 as? NSTextField }.first
+    }
+
+    private static func verifyInlineSheetName(_ editor: EditorController, document: MindDocument, in window: NSWindow) throws {
+        let surface = editor.surface
+        let original = document.workbook.sheets[0].title
+        editor.renameSheet()
+        let field = surface.tabNameField
+        guard !field.isHidden, let input = field.currentEditor() as? NSTextView else {
+            throw Failure("The footer did not open an inline canvas name field")
+        }
+        input.insertText("临时画布标题", replacementRange: input.selectedRange())
+        _ = editor.control(field, textView: input, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        try expect(window.attachedSheet == nil && field.isHidden && document.workbook.sheets[0].title == original,
+                   "Escape exits footer editing and preserves the canvas name")
+        editor.renameSheet()
+        guard let next = field.currentEditor() as? NSTextView else { throw Failure("Cannot reopen the footer field") }
+        next.insertText("画布改名验收", replacementRange: next.selectedRange())
+        _ = editor.control(field, textView: next, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        try expect(window.attachedSheet == nil && field.isHidden && document.workbook.sheets[0].title == "画布改名验收" &&
+                   editor.sheetIndex == 0, "Return renames the canvas in its footer tab")
+        document.history.undo()
+    }
+
+    private static func verifyLiveTopicSizing(_ editor: EditorController, document: MindDocument, in window: NSWindow) throws {
+        let canvas = editor.surface.canvas
+        canvas.fit()
+        let root = document.workbook.sheets[0].root
+        guard let childID = root.children().first?.id, let scene = canvas.scene,
+              let original = scene.byID[root.id], let child = scene.byID[childID] else {
+            throw Failure("The live sizing fixture lacks a root or branch")
+        }
+        canvas.beginEditing(root.id)
+        guard let field = inlineField(in: editor), let input = field.currentEditor() as? NSTextView else {
+            throw Failure("The root did not receive an inline field editor")
+        }
+        let initialWidth = field.frame.width
+        let title = "青墨同学的一次答疑现场"
+        input.insertText(title, replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        guard let wide = canvas.scene?.byID[root.id], let moved = canvas.scene?.byID[childID] else {
+            throw Failure("The draft removed the root or branch")
+        }
+        try expect(wide.rect.width > original.rect.width && moved.rect != child.rect && field.frame.width > initialWidth,
+                   "Typing grows the root, editor, and connected layout before confirmation")
+        try expect(document.workbook.sheets[0].root.title == root.title && window.firstResponder === input,
+                   "Live layout preserves the draft and native field editor")
+        input.insertText("短标题", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        try expect(field.frame.width < wide.titleRect.width * canvas.zoom + 4 && canvas.scene?.byID[root.id]?.rect == original.rect,
+                   "Replacing a draft with shorter text contracts the topic immediately")
+        _ = canvas.control(field, textView: input, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        try expect(canvas.scene?.byID[root.id]?.rect == original.rect && document.workbook.sheets[0].root.title == root.title,
+                   "Escape restores the committed title and geometry")
+
+        canvas.beginEditing(root.id)
+        guard let nextField = inlineField(in: editor), let next = nextField.currentEditor() as? NSTextView else {
+            throw Failure("The inline field did not reopen")
+        }
+        next.insertText(title, replacementRange: NSRange(location: 0, length: next.string.utf16.count))
+        let previewRect = canvas.scene?.byID[root.id]?.rect
+        _ = canvas.control(nextField, textView: next, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        try expect(document.workbook.sheets[0].root.title == title && canvas.scene?.byID[root.id]?.rect == previewRect,
+                   "The confirmed title uses exactly the preview geometry")
+        document.history.undo()
+        try expect(document.workbook.sheets[0].root.title == root.title, "Undo reverts the title in one step")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+    }
+
+    private static func verifyRightPan(_ editor: EditorController, in window: NSWindow) throws {
+        let canvas = editor.surface.canvas
+        canvas.fit()
+        let selected = editor.activeTopicIDs
+        guard let rootID = canvas.scene?.rootID else { throw Failure("The pan fixture is empty") }
+        canvas.beginEditing(rootID)
+        guard let field = inlineField(in: editor) else { throw Failure("Cannot locate the canvas position marker") }
+        let original = field.frame.origin
+        let start = CGPoint(x: 30, y: 55), end = CGPoint(x: 90, y: 111)
+        window.sendEvent(mouse(.rightMouseDown, at: start, in: canvas))
+        window.sendEvent(mouse(.rightMouseDragged, at: end, in: canvas))
+        try expect(abs(field.frame.minX - original.x - 60) < 1 && abs(field.frame.minY - original.y - 56) < 1,
+                   "Right mouse drag pans the canvas while the button is held")
+        window.sendEvent(mouse(.rightMouseUp, at: end, in: canvas))
+        try expect(editor.activeTopicIDs == selected && inlineField(in: editor) === field,
+                   "Releasing a right drag preserves topic selection and the inline editor")
+        canvas.finishEditing(cancel: true)
+        window.makeFirstResponder(canvas)
+        canvas.fit()
+    }
+
+    private static func verifyOutlineView(_ editor: EditorController, document: MindDocument,
+                                          in window: NSWindow, folder: URL) throws {
+        let surface = editor.surface
+        let root = document.workbook.sheets[0].root
+        let structure = root["structureClass"] as? String
+        surface.toggleOutlineView.performClick(nil)
+        try expect(surface.isOutlineMode && surface.canvas.isHidden && surface.sidebar.frame.width == surface.bounds.width &&
+                   surface.outline.numberOfRows > 1 && surface.outline.selectedRow == 0 &&
+                   !surface.aiConnection.isHidden && !surface.share.isHidden && surface.layoutChoice.isHidden,
+                   "The same selected map opens in a full-width document outline")
+        try capture(surface, at: folder.appendingPathComponent("outline-preview.png"))
+        editor.renameTopic()
+        guard let input = window.firstResponder as? NSTextView,
+              let cell = surface.outline.view(atColumn: 0, row: 0, makeIfNecessary: false) as? OutlineTopicCell else {
+            throw Failure("The outline did not start its inline title editor")
+        }
+        input.insertText("大纲内编辑", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        _ = editor.control(cell.heading, textView: input, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        try expect(document.workbook.sheets[0].root.title == "大纲内编辑" && surface.outline.selectedRow == 0,
+                   "Editing the outline updates the shared topic and preserves the selection")
+        document.history.undo()
+        let total = root.children().count
+        surface.outline.keyDown(with: key(.keyDown, "\t", code: 48, in: window))
+        try expect(document.workbook.sheets[0].root.children().count == total + 1 && window.firstResponder === surface.outline,
+                   "Tab adds a child and stays in the outline")
+        document.history.undo()
+        surface.tabButtons[1].performClick(nil)
+        try expect(surface.isOutlineMode && editor.sheetIndex == 1 && surface.outline.selectedRow == 0,
+                   "Switching sheets retains the outline presentation")
+        surface.tabButtons[0].performClick(nil)
+        surface.toggleOutlineView.performClick(nil)
+        try expect(!surface.isOutlineMode && !surface.canvas.isHidden && document.workbook.sheets[0].root.title == root.title &&
+                   document.workbook.sheets[0].root["structureClass"] as? String == structure,
+                   "Returning to the map restores its view and stored layout")
+    }
+
+    private static func captureTopic(_ editor: EditorController, id: String, at url: URL) throws {
+        let canvas = editor.surface.canvas
+        guard let rect = canvas.scene?.byID[id]?.rect else { throw Failure("Title layout fixture is missing") }
+        let top = fittedPoint(rect.origin, in: canvas)
+        let box = CGRect(x: top.x - 9, y: top.y - 9, width: rect.width * canvas.zoom + 18, height: rect.height * canvas.zoom + 18)
+        canvas.displayIfNeeded()
+        guard let image = canvas.bitmapImageRepForCachingDisplay(in: box) else { throw Failure("Cannot render title layout fixture") }
+        canvas.cacheDisplay(in: box, to: image)
+        guard let png = image.representation(using: .png, properties: [:]) else { throw Failure("Cannot encode title layout fixture") }
+        try png.write(to: url)
+    }
+
+    private static func key(_ type: NSEvent.EventType, _ text: String, code: UInt16, in window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                         windowNumber: window.windowNumber, context: nil, characters: text,
+                         charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
+    }
+
+    private static func drag(_ canvas: MapCanvas, node id: String, to destination: CGPoint,
+                             preview: (() throws -> Void)? = nil) throws {
+        guard let source = canvas.scene?.byID[id]?.rect else { throw Failure("Missing draggable node") }
+        let start = fittedPoint(CGPoint(x: source.midX, y: source.midY), in: canvas)
+        let end = fittedPoint(destination, in: canvas)
+        try expect(canvas.bounds.contains(start) && canvas.bounds.contains(end), "Pointer uses the real canvas bounds")
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: start, in: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: end, in: canvas))
+        try preview?()
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: end, in: canvas))
+    }
+
+    private static func verifyNightMode(editor: EditorController, folder: URL) throws {
+        let oldAppearance = NSApp.appearance
+        let defaults = UserDefaults.standard
+        let key = MozhiApp.nightModePreference
+        let oldPreference = defaults.object(forKey: key)
+        defer {
+            NSApp.appearance = oldAppearance
+            defaults.set(oldPreference, forKey: key)
+        }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        let lightPNG = try editor.surface.canvas.export("png")
+        editor.surface.toggleAppearance.performClick(nil)
+        try expect(NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua &&
+                   defaults.bool(forKey: key), "The toolbar switches the app to night mode and stores the preference")
+        try capture(editor.surface, at: folder.appendingPathComponent("editor-night.png"))
+        let darkPNG = try editor.surface.canvas.export("png")
+        try expect(darkPNG == lightPNG, "Night mode does not recolor PNG exports")
+        editor.surface.toggleAppearance.performClick(nil)
+        try expect(NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua &&
+                   !defaults.bool(forKey: key), "The same control restores the light theme")
+    }
+
+    private static func verifyWindowZoom(_ window: NSWindow, surface: EditorSurface) throws {
+        let original = window.frame
+        guard let available = window.screen?.visibleFrame,
+              available.width > original.width + 8 || available.height > original.height + 8 else { return }
+        func doubleClickToolbar() throws {
+            surface.layoutSubtreeIfNeeded()
+            let x = (surface.openFile.frame.maxX + surface.child.frame.minX) / 2
+            let anchor = CGPoint(x: x, y: surface.child.frame.midY)
+            guard let click = NSEvent.mouseEvent(with: .leftMouseDown, location: surface.convert(anchor, to: nil),
+                                                 modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                 context: nil, eventNumber: 1, clickCount: 2, pressure: 1) else {
+                throw Failure("Could not create a titlebar double-click")
+            }
+            window.sendEvent(click)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        }
+        try doubleClickToolbar()
+        try expect(window.frame.width > original.width || window.frame.height > original.height,
+                   "Double-clicking blank toolbar space enlarges the window")
+        try doubleClickToolbar()
+        try expect(window.frame == original, "A second toolbar double-click restores the prior window bounds")
+    }
+
+    private static func fittedPoint(_ point: CGPoint, in canvas: MapCanvas) -> CGPoint {
+        let scene = canvas.scene?.bounds ?? .zero
+        return CGPoint(x: canvas.bounds.midX + (point.x - scene.midX) * canvas.zoom,
+                       y: canvas.bounds.midY + (point.y - scene.midY) * canvas.zoom)
+    }
+
+    private static func mouse(_ type: NSEvent.EventType, at point: CGPoint, in canvas: MapCanvas,
+                              clicks: Int = 1, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: modifiers,
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: canvas.window?.windowNumber ?? 0,
+                           context: nil, eventNumber: 1, clickCount: clicks, pressure: 1)!
+    }
+
+    private static func capture(_ view: NSView, at url: URL) throws {
+        view.displayIfNeeded()
+        guard let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("Could not allocate UI capture") }
+        view.cacheDisplay(in: view.bounds, to: image)
+        guard let data = image.representation(using: .png, properties: [:]) else { throw Failure("Could not encode UI capture") }
+        try data.write(to: url)
+    }
+}

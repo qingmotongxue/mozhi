@@ -1,0 +1,9 @@
+.DS_Store
+.signing.*/
+.venv/
+build/
+*.app/
+*.dmg
+*.xmind
+*.xcresult/
+__pycache__/
