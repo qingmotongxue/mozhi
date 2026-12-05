@@ -75,19 +75,21 @@ enum MCPDocuments {
                 let document = try resolve(arguments)
                 let index = try sheetIndex(document, arguments)
                 reply(["result": try read(document, sheetIndex: index, arguments)])
+            case .preview:
+                let document = try resolve(arguments)
+                reply(try preview(document, sheetIndex: sheetIndex(document, arguments), arguments))
             case .edit:
                 reply(["result": try edit(resolve(arguments), arguments)])
             case .focus:
-                let document = try resolve(arguments)
-                let index = try sheetIndex(document, arguments)
-                let id = try arguments.required("topicId", limit: 400)
-                guard let editor = editor(of: document), document.workbook.topic(id, in: index) != nil else {
-                    throw MCPFailure("找不到指定的主题。")
-                }
-                editor.focusMCPTopic(id, sheetID: document.workbook.sheets[index].id)
-                reply(["result": ["documentId": document.mcpID, "sheetId": document.workbook.sheets[index].id, "topicId": id]])
+                reply(["result": try focus(resolve(arguments), arguments)])
             case .save:
                 try save(resolve(arguments), arguments, reply: reply)
+            case .close:
+                let document = try resolve(arguments)
+                guard document.windowControllers.isEmpty else { throw MCPFailure("请在墨枝窗口中关闭这份导图。") }
+                guard !document.isDocumentEdited else { throw MCPFailure("导图还有未保存的修改，请先保存。") }
+                document.close()
+                reply(["result": ["documentId": document.mcpID, "closed": true]])
             }
         } catch {
             reply(["error": error.localizedDescription])
@@ -99,13 +101,30 @@ enum MCPDocuments {
     }
 
     private static var activeDocument: MindDocument? {
+        let openDocuments = documents
+        if openDocuments.count == 1 { return openDocuments.first }
+        guard openDocuments.allSatisfy({ !$0.windowControllers.isEmpty }) else { return nil }
         if let current = NSDocumentController.shared.currentDocument as? MindDocument { return current }
-        let windowDocument = NSApp.orderedWindows.compactMap { $0.windowController?.document as? MindDocument }.first
-        return windowDocument ?? (documents.count == 1 ? documents.first : nil)
+        return NSApp.orderedWindows.lazy.filter(\.isVisible).compactMap { $0.windowController?.document as? MindDocument }.first
     }
 
     private static func editor(of document: MindDocument) -> EditorController? {
         document.windowControllers.first as? EditorController
+    }
+
+    private static func windowVisible(_ document: MindDocument) -> Bool {
+        document.windowControllers.contains { $0.window?.isVisible == true && $0.window?.isMiniaturized == false }
+    }
+
+    private static func showWindow(_ document: MindDocument) {
+        document.showWindows()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private static func requireNoDraft(_ document: MindDocument) throws {
+        if editor(of: document)?.hasPendingManualEdit == true {
+            throw MCPFailure("这份导图正在手动编辑，请先完成或取消当前输入。读取和预览仍可使用。")
+        }
     }
 
     private static func resolve(_ arguments: MCPArguments) throws -> MindDocument {
@@ -128,16 +147,29 @@ enum MCPDocuments {
             }
             return match
         }
-        return editor(of: document)?.sheetIndex ?? 0
+        return currentSheetIndex(document)
+    }
+
+    private static func currentSheetIndex(_ document: MindDocument) -> Int {
+        if let editor = editor(of: document) { return editor.sheetIndex }
+        return document.workbook.sheets.firstIndex { $0.id == document.mcpLocation?.sheetID } ?? 0
+    }
+
+    private static func backgroundSelection(_ document: MindDocument, at index: Int) -> String? {
+        guard let location = document.mcpLocation, location.sheetID == document.workbook.sheets[index].id,
+              document.workbook.topic(location.topicID, in: index) != nil else { return nil }
+        return location.topicID
     }
 
     private static func describe(_ document: MindDocument) -> MapObject {
         let edit = editor(of: document)
-        let sheet = document.workbook.sheets[edit?.sheetIndex ?? 0]
+        let index = currentSheetIndex(document)
+        let sheet = document.workbook.sheets[index]
+        let selection = edit?.activeTopicIDs.sorted() ?? [backgroundSelection(document, at: index) ?? sheet.root.id]
         return ["documentId": document.mcpID, "title": document.displayName ?? "未命名",
                 "path": document.fileURL?.path as Any? ?? NSNull(), "active": activeDocument === document,
                 "dirty": document.isDocumentEdited, "revision": document.mcpRevision, "activeSheetId": sheet.id,
-                "selectedTopicIds": edit?.activeTopicIDs.sorted() ?? [],
+                "selectedTopicIds": selection, "windowVisible": windowVisible(document),
                 "sheets": document.workbook.sheets.map { ["sheetId": $0.id, "title": $0.title, "rootTopicId": $0.root.id] }]
     }
 
@@ -150,11 +182,13 @@ enum MCPDocuments {
 
     private static func open(_ arguments: MCPArguments, reply: @escaping Response) throws {
         let url = try xmindURL(arguments.required("path", limit: 8_000))
+        let show = try arguments.boolean("show") ?? false
         let properties = try url.resourceValues(forKeys: [.isRegularFileKey])
         guard properties.isRegularFile == true else { throw MCPFailure("指定路径不是可打开的 .xmind 文件。") }
-        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, error in
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: false) { document, _, error in
             if let error { reply(["error": error.localizedDescription]); return }
             guard let document = document as? MindDocument else { reply(["error": "墨枝无法打开这份导图。"]); return }
+            if show { showWindow(document) }
             reply(["result": describe(document)])
         }
     }
@@ -162,7 +196,8 @@ enum MCPDocuments {
     private static func create(_ arguments: MCPArguments) throws -> MapObject {
         let title = try arguments.required("title", limit: 8_000)
         let sheetTitle = try arguments.text("sheetTitle", limit: 400) ?? "画布 1"
-        guard let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(true) as? MindDocument else {
+        let show = try arguments.boolean("show") ?? false
+        guard let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(false) as? MindDocument else {
             throw MCPFailure("墨枝无法新建导图。")
         }
         document.change("新建导图") { workbook in
@@ -170,11 +205,52 @@ enum MCPDocuments {
             workbook.sheets[0]["rootTopic"] = workbook.sheets[0].root.merging(["title": title]) { _, updated in updated }
             return true
         }
+        if show { showWindow(document) }
         return describe(document)
     }
 
+    private static func focus(_ document: MindDocument, _ arguments: MCPArguments) throws -> MapObject {
+        let index = try sheetIndex(document, arguments)
+        let topicID = try arguments.required("topicId", limit: 400)
+        let show = try arguments.boolean("show") ?? false
+        guard document.workbook.topic(topicID, in: index) != nil else { throw MCPFailure("找不到指定的主题。") }
+        try requireNoDraft(document)
+        let sheetID = document.workbook.sheets[index].id
+        if let editor = editor(of: document) { editor.focusMCPTopic(topicID, sheetID: sheetID) }
+        else { document.mcpLocation = (sheetID, topicID) }
+        if show { showWindow(document) }
+        return ["documentId": document.mcpID, "sheetId": sheetID, "topicId": topicID, "windowVisible": windowVisible(document)]
+    }
+
+    private static func preview(_ document: MindDocument, sheetIndex: Int, _ arguments: MCPArguments) throws -> MapObject {
+        let maxDimension = try arguments.integer("maxDimension", within: MozhiMCPTool.previewSizeRange) ?? 1200
+        let appearance: NSAppearance
+        switch try arguments.text("theme", limit: 16) ?? "current" {
+        case "current": appearance = editor(of: document)?.window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        case "light": appearance = NSAppearance(named: .aqua) ?? NSApp.effectiveAppearance
+        case "dark": appearance = NSAppearance(named: .darkAqua) ?? NSApp.effectiveAppearance
+        default: throw MCPFailure("预览主题需要为 current、light 或 dark。")
+        }
+        let sheet = document.workbook.sheets[sheetIndex]
+        let liveEditor = editor(of: document).flatMap { $0.sheetIndex == sheetIndex ? $0 : nil }
+        let scene: MapScene
+        let selection: Set<String>
+        if let liveEditor, let committed = liveEditor.surface.canvas.documentScene {
+            scene = committed
+            selection = liveEditor.activeTopicIDs
+        } else {
+            let selected = backgroundSelection(document, at: sheetIndex) ?? sheet.root.id
+            selection = [selected]
+            scene = MapScene(sheet: sheet, expanded: document.workbook.foldedAncestors(of: selected, in: sheetIndex), image: document.image(for:))
+        }
+        let image = try MapCanvas.preview(scene, selection: selection, appearance: appearance, maxDimension: maxDimension)
+        return ["result": ["documentId": document.mcpID, "sheetId": sheet.id, "revision": document.mcpRevision,
+                           "windowVisible": windowVisible(document), "width": image.width, "height": image.height],
+                "image": ["type": "image", "mimeType": "image/png", "data": image.data.base64EncodedString()]]
+    }
+
     private static func save(_ document: MindDocument, _ arguments: MCPArguments, reply: @escaping Response) throws {
-        editor(of: document)?.commitPending()
+        try requireNoDraft(document)
         let requested = try arguments.text("path", limit: 8_000).map(xmindURL)
         guard let url = requested ?? document.fileURL else {
             throw MCPFailure("未命名文档需要提供 .xmind 保存路径。")
@@ -272,7 +348,7 @@ enum MCPDocuments {
         guard let operations = arguments.values["operations"] as? [MapObject], (1...200).contains(operations.count) else {
             throw MCPFailure("每次编辑需要 1 至 200 条操作。")
         }
-        editor(of: document)?.commitPending()
+        try requireNoDraft(document)
         if let expected = try arguments.integer("expectedRevision", within: 0...Int.max), expected != document.mcpRevision {
             throw MCPFailure("导图自上次读取后已变更。请读取当前内容和 revision 后再编辑。")
         }

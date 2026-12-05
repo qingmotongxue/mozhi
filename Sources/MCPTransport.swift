@@ -19,14 +19,17 @@ final class MCPLineReader {
 
     func next() throws -> Data? {
         var chunk = [UInt8](repeating: 0, count: 16_384)
+        var scanned = 0
         while true {
-            if let end = buffer.firstIndex(of: 10) {
+            let start = buffer.index(buffer.startIndex, offsetBy: scanned)
+            if let end = buffer[start...].firstIndex(of: 10) {
                 guard buffer.distance(from: buffer.startIndex, to: end) <= limit else { throw MCPFailure("MCP 消息超过大小上限。") }
                 let message = Data(buffer[..<end])
                 buffer.removeSubrange(...end)
                 return message
             }
             guard buffer.count <= limit else { throw MCPFailure("MCP 消息超过大小上限。") }
+            scanned = buffer.count
             let count = chunk.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
             if count > 0 { buffer.append(contentsOf: chunk.prefix(count)); continue }
             if count < 0 && errno == EINTR { continue }
@@ -61,7 +64,7 @@ private struct MCPSocket {
         guard confstr(_CS_DARWIN_USER_TEMP_DIR, &directory, size) == size else {
             throw MCPFailure("无法获取本地 MCP 地址。")
         }
-        var name = "mozhi-mcp-v1"
+        var name = "mozhi-mcp-v2"
         #if MOZHI_VERIFY
         if let instance = ProcessInfo.processInfo.environment["MOZHI_MCP_TEST_INSTANCE"],
            !instance.isEmpty, instance.utf8.count <= 12,
@@ -216,11 +219,15 @@ final class MCPListener {
     func stop() { source?.cancel(); source = nil }
     deinit { stop() }
 
-    static func request(tool: String, arguments: MapObject) throws -> MapObject {
+    static func request(tool: MozhiMCPTool, arguments: MapObject) throws -> MapObject {
         let endpoint = try MCPSocket()
-        let client = try connectOrLaunch(endpoint)
+        let connected = try endpoint.connect()
+        if connected == nil, tool == .list { return ["result": ["documents": [] as [MapObject]]] }
+        guard let client = try connected ?? (tool.canStartApp ? launchAndConnect(endpoint) : nil) else {
+            throw MCPFailure("墨枝当前没有后台会话。请先新建或打开一份导图。")
+        }
         defer { close(client) }
-        try MCPLineReader.send(["tool": tool, "arguments": arguments], to: client)
+        try MCPLineReader.send(["tool": tool.rawValue, "arguments": arguments], to: client)
         guard let data = try MCPLineReader(client, limit: 12 * 1024 * 1024).next(),
               let response = try JSONSerialization.jsonObject(with: data) as? MapObject else {
             throw MCPFailure("墨枝未返回操作结果。请先检查导图内容，再决定是否重试。")
@@ -228,20 +235,27 @@ final class MCPListener {
         return response
     }
 
-    private static func connectOrLaunch(_ endpoint: MCPSocket) throws -> Int32 {
-        if let client = try endpoint.connect() { return client }
-        let launch = Process()
-        launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        launch.arguments = ["-g", "-a", Bundle.main.bundleURL.path, "--args", "--mcp-app"]
-        launch.standardInput = FileHandle.nullDevice
-        launch.standardOutput = FileHandle.nullDevice
-        launch.standardError = FileHandle.nullDevice
-        try launch.run()
+    private static func launchAndConnect(_ endpoint: MCPSocket) throws -> Int32 {
+        let lock = Darwin.open(endpoint.path + ".launch", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw MCPFailure("无法锁定墨枝的后台启动。") }
+        defer { close(lock) }
         let deadline = DispatchTime.now() + 7
+        var launched = false
         repeat {
-            Thread.sleep(forTimeInterval: 0.08)
             if let client = try endpoint.connect() { return client }
+            if !launched, flock(lock, LOCK_EX | LOCK_NB) == 0 {
+                if let client = try endpoint.connect() { return client }
+                let launch = Process()
+                launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                launch.arguments = ["-g", "-n", "-a", Bundle.main.bundleURL.path, "--args", "--mcp-app"]
+                launch.standardInput = FileHandle.nullDevice
+                launch.standardOutput = FileHandle.nullDevice
+                launch.standardError = FileHandle.nullDevice
+                try launch.run()
+                launched = true
+            }
+            Thread.sleep(forTimeInterval: 0.05)
         } while DispatchTime.now() < deadline
-        throw MCPFailure("无法连接墨枝。请确认当前运行的是支持 MCP 的 1.5 或更新版本。")
+        throw MCPFailure("无法启动墨枝的后台连接。请检查 MCP 配置中的墨枝应用路径。")
     }
 }

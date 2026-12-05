@@ -6,9 +6,13 @@ enum MozhiMCPTool: String, CaseIterable {
     case open = "mozhi_open_document"
     case create = "mozhi_create_document"
     case read = "mozhi_read_map"
+    case preview = "mozhi_preview_map"
     case edit = "mozhi_edit_map"
     case focus = "mozhi_focus_topic"
     case save = "mozhi_save_document"
+    case close = "mozhi_close_document"
+
+    static let previewSizeRange = 320...1440
 
     private static func text(_ description: String) -> MapObject {
         ["type": "string", "description": description]
@@ -22,14 +26,17 @@ enum MozhiMCPTool: String, CaseIterable {
         ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
     }
 
-    private static let targetDocument: MapObject = ["documentId": text("文档 ID。省略时使用墨枝当前文档。")]
+    private static let targetDocument: MapObject = ["documentId": text("文档 ID。后台和前台有多份文档时，请使用打开或新建时返回的 ID。")]
     private static let targetMap = targetDocument.merging(["sheetId": text("画布 ID。省略时使用文档的当前画布。")]) { _, newer in newer }
+    private static let show: MapObject = ["type": "boolean", "default": false, "description": "仅在用户要看墨枝窗口时设为 true。默认在后台处理。"]
+
+    var canStartApp: Bool { self == .create || self == .open }
 
     var properties: MapObject {
         switch self {
         case .list: return [:]
-        case .open: return ["path": Self.text("现有 .xmind 文件的绝对路径。")]
-        case .create: return ["title": Self.text("中心主题文字。"), "sheetTitle": Self.text("初始画布名称，默认画布 1。")]
+        case .open: return ["path": Self.text("现有 .xmind 文件的绝对路径。"), "show": Self.show]
+        case .create: return ["title": Self.text("中心主题文字。"), "sheetTitle": Self.text("初始画布名称，默认画布 1。"), "show": Self.show]
         case .read:
             return Self.targetMap.merging([
                 "topicId": Self.text("子树起点的主题 ID，默认中心主题。"),
@@ -38,27 +45,35 @@ enum MozhiMCPTool: String, CaseIterable {
                 "limit": Self.integer("每页的主题数，默认 100。", 1, 300),
                 "offset": Self.integer("从第几条匹配结果起返回，默认 0。", 0, 120_000)
             ]) { _, newer in newer }
+        case .preview:
+            return Self.targetMap.merging([
+                "maxDimension": Self.integer("PNG 最长边的像素上限，默认 1200。", Self.previewSizeRange.lowerBound, Self.previewSizeRange.upperBound),
+                "theme": ["type": "string", "enum": ["current", "light", "dark"], "default": "current"]
+            ]) { _, newer in newer }
         case .edit:
             return Self.targetMap.merging([
                 "expectedRevision": Self.integer("可选。传入最近一次读取的 revision，避免覆盖期间发生的手工编辑。", 0, Int.max),
                 "operations": Self.operationList
             ]) { _, newer in newer }
         case .focus:
-            return Self.targetMap.merging(["topicId": Self.text("要在画布中选中并定位的主题 ID。")]) { _, newer in newer }
+            return Self.targetMap.merging(["topicId": Self.text("要在画布中选中并定位的主题 ID。"), "show": Self.show]) { _, newer in newer }
         case .save:
             return Self.targetDocument.merging(["path": Self.text("未命名文档需要提供 .xmind 绝对路径。保存现有文档时省略。提供新路径可另存为。")]) { _, newer in newer }
+        case .close: return Self.targetDocument
         }
     }
 
     private var description: String {
         switch self {
-        case .list: return "列出墨枝中的打开文档、画布、当前选中主题和版本。返回实时内存状态，包括已经完成的未保存改动。"
-        case .open: return "在墨枝中打开本地 .xmind 文件，返回文档和画布 ID。"
-        case .create: return "新建一份可在墨枝中立即查看的导图，返回文档和中心主题 ID。用 mozhi_save_document 落盘。"
+        case .list: return "列出墨枝的文档、窗口可见性、画布、选中主题和版本。返回当前内存状态。"
+        case .open: return "后台打开本地 .xmind 文件，返回文档和画布 ID。用户明确需要打开窗口时可传 show: true。"
+        case .create: return "在后台新建导图，返回文档和中心主题 ID。用 mozhi_save_document 落盘。"
         case .read: return "读取导图主题树或关键词搜索结果。每条包含 ID、父主题、深度和内容。用 nextOffset 翻页，或指定 topicId 读取子树。"
+        case .preview: return "从当前内存版本直接渲染完整画布，返回 PNG 图像及尺寸、版本。可查看后台文档和未保存的改动。"
         case .edit: return "以一个可撤销的事务编辑 .xmind。操作按顺序执行，使用 ref（例如 plan）为新增主题命名，在同一批次用 $plan 引用。失败时整批不提交。"
-        case .focus: return "切到指定画布并把主题定位到可见区域，可定位收起分支里的主题。"
+        case .focus: return "定位并选中主题，可进入收起分支。后台文档的定位可从预览读取，传 show: true 可显式显示窗口。"
         case .save: return "保存墨枝里的当前版本。未命名文档提供 .xmind 路径。已有同名文件时用于另存为的路径不会被覆盖。"
+        case .close: return "关闭已保存且未打开窗口的后台文档，释放内存。"
         }
     }
 
@@ -73,9 +88,9 @@ enum MozhiMCPTool: String, CaseIterable {
         }
         return ["name": rawValue, "description": description,
                 "inputSchema": Self.object(properties, required: required),
-                "annotations": ["readOnlyHint": self == .list || self == .read,
+                "annotations": ["readOnlyHint": self == .list || self == .read || self == .preview,
                                 "destructiveHint": self == .edit || self == .save,
-                                "idempotentHint": self == .list || self == .open || self == .read || self == .focus,
+                                "idempotentHint": self == .list || self == .open || self == .read || self == .preview || self == .focus,
                                 "openWorldHint": false]]
     }
 
@@ -118,7 +133,7 @@ enum NativeMCP {
     private static let modernVersion = "2026-07-28"
     private static let handshakeVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
     private static let capabilities: MapObject = ["tools": [:] as MapObject]
-    private static let instructions = "先列出墨枝文档或按绝对路径打开 .xmind。用 read_map 获取主题 ID，把连续修改放入一批 edit_map，需要明确保存时调用 save_document。"
+    private static let instructions = "用 open_document 或 create_document 在后台加载导图，并在后续调用中传入返回的 documentId。用 read_map 获取结构和主题 ID，用 preview_map 查看原生画布 PNG。把连续修改放入一批 edit_map，调用 save_document 保存。仅在用户要看墨枝窗口时传入 show: true。"
     static let serverInfo: MapObject = ["name": "mozhi", "title": "墨枝",
                                       "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.0"]
     private static let protocolKey = "io.modelcontextprotocol/protocolVersion"
@@ -197,11 +212,13 @@ enum NativeMCP {
                 return respond(toolError("不认识的参数：\(unexpected.sorted().joined(separator: "、"))。"))
             }
             do {
-                let reply = try MCPListener.request(tool: tool.rawValue, arguments: arguments)
+                let reply = try MCPListener.request(tool: tool, arguments: arguments)
                 if let message = reply["error"] as? String { return respond(toolError(message)) }
                 guard let result = reply["result"] as? MapObject else { throw MCPFailure("墨枝没有返回工具结果。") }
                 let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes])
-                var content: MapObject = ["content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]]]
+                var blocks: [MapObject] = [["type": "text", "text": String(decoding: data, as: UTF8.self)]]
+                if let image = reply["image"] as? MapObject { blocks.append(image) }
+                var content: MapObject = ["content": blocks]
                 if modern || (negotiated ?? "") >= "2025-06-18" { content["structuredContent"] = result }
                 return respond(content)
             } catch {

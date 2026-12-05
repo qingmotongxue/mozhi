@@ -12,7 +12,7 @@ enum MozhiApp {
         let app = NSApplication.shared
         let delegate = MozhiDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(CommandLine.arguments.contains("--mcp-app") ? .accessory : .regular)
         let night = UserDefaults.standard.bool(forKey: nightModePreference)
         app.appearance = NSAppearance(named: night ? .darkAqua : .aqua)
         delegate.installMenus()
@@ -37,10 +37,15 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
     }
 
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
-        if CommandLine.arguments.contains("--mcp-app") { return false }
+        if sender.activationPolicy() == .accessory { return false }
         #if MOZHI_VERIFY
         if CommandLine.arguments.contains("--verify") { return false }
         #endif
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if sender.activationPolicy() == .accessory { sender.setActivationPolicy(.regular) }
         return true
     }
 
@@ -56,7 +61,10 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
         }
         #endif
         do { mcpListener = try MCPListener(handler: MCPDocuments.handle) }
-        catch { NSLog("墨枝本地 MCP：%@", error.localizedDescription) }
+        catch {
+            NSLog("墨枝本地 MCP：%@", error.localizedDescription)
+            if NSApp.activationPolicy() == .accessory { NSApp.terminate(nil) }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) { mcpListener?.stop() }

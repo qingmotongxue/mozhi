@@ -42,7 +42,9 @@
 codex mcp add mozhi -- '/Applications/墨枝.app/Contents/MacOS/Mozhi' --mcp
 ```
 
-服务通过本机 stdio 与客户端通信。AI 可以列出打开的文档、新建或打开 `.xmind`、读取或搜索主题、批量编辑、定位主题和保存。修改即时反映在画布上，整批编辑可一次撤销。
+服务通过本机 stdio 与客户端通信。AI 默认在后台新建、打开、编辑和保存导图。后续调用可以用新建或打开时返回的 `documentId` 指定文档。用户明确想看墨枝窗口时，在打开、新建或定位工具中传入 `show: true`。
+
+`mozhi_preview_map` 直接返回原生画布的 PNG，支持浅色和夜间配色，也可查看未保存的编辑。`mozhi_read_map` 用于读取主题结构，`mozhi_edit_map` 可批量编辑并一次撤销。后台导图保存后，可以用 `mozhi_close_document` 释放。
 
 ## 从源码构建
 

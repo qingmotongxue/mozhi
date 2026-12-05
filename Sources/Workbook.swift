@@ -222,6 +222,17 @@ struct Workbook {
         return path.reduce(sheets[sheetIndex].root) { $0.children($1.group)[$1.index] }
     }
 
+    func foldedAncestors(of id: String, in sheetIndex: Int) -> Set<String> {
+        guard let path = path(to: id, in: sheetIndex) else { return [] }
+        var folded: Set<String> = []
+        var topic = sheets[sheetIndex].root
+        for step in path {
+            if topic.isFolded { folded.insert(topic.id) }
+            topic = topic.children(step.group)[step.index]
+        }
+        return folded
+    }
+
     mutating func edit(_ id: String, in sheetIndex: Int, _ update: (inout MapObject) -> Void) {
         guard let path = path(to: id, in: sheetIndex) else { return }
         updateTopic(at: path, in: sheetIndex, update)

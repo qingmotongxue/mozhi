@@ -11,6 +11,7 @@ final class MindDocument: NSDocument {
     private(set) var container = XMindFile()
     let mcpID = mapID()
     private(set) var mcpRevision = 0
+    var mcpLocation: (sheetID: String, topicID: String)?
     let history = UndoManager()
     private let images = NSCache<NSString, NSImage>()
     private var missingImages = Set<String>()
@@ -152,7 +153,20 @@ final class MindDocument: NSDocument {
     }
 
     override func makeWindowControllers() {
-        addWindowController(EditorController(model: self))
+        let editor = EditorController(model: self)
+        addWindowController(editor)
+        if let location = mcpLocation,
+           let index = workbook.sheets.firstIndex(where: { $0.id == location.sheetID }),
+           workbook.topic(location.topicID, in: index) != nil {
+            editor.focusMCPTopic(location.topicID, sheetID: location.sheetID)
+        }
+        mcpLocation = nil
+    }
+
+    override func showWindows() {
+        if windowControllers.isEmpty { makeWindowControllers() }
+        if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) }
+        super.showWindows()
     }
 
     override func canClose(withDelegate delegate: Any, shouldClose shouldCloseSelector: Selector?,
@@ -288,6 +302,10 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     var sheetIndex: Int { model?.workbook.sheets.firstIndex { $0.id == sheetID } ?? 0 }
     var activeTopicID: String { selectedID }
     var activeTopicIDs: Set<String> { selectedIDs }
+    var hasPendingManualEdit: Bool {
+        surface.canvas.isEditing || outlineDraft != nil || tabDraftID != nil || topicInfoTarget != nil
+            || !surface.documentNameField.isHidden || renamingFile || window?.attachedSheet != nil
+    }
 
     init(model: MindDocument) {
         self.model = model
@@ -678,9 +696,8 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
 
     func focusMCPTopic(_ topicID: String, sheetID: String) {
-        commitPending()
         surface.canvas.endLinking()
-        switchSheet(to: sheetID)
+        switchSheet(to: sheetID, commitEdits: false)
         selectFromOutline(topicID)
     }
 
@@ -688,12 +705,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         guard let model else { return }
         let previous = expanded
         for id in ids where surface.canvas.scene?.byID[id] == nil {
-            guard let path = model.workbook.path(to: id, in: sheetIndex) else { continue }
-            var node = model.workbook.sheets[sheetIndex].root
-            for step in path {
-                if node.isFolded { expanded.insert(node.id) }
-                node = node.children(step.group)[step.index]
-            }
+            expanded.formUnion(model.workbook.foldedAncestors(of: id, in: sheetIndex))
         }
         if expanded != previous { refresh() }
     }
@@ -1311,9 +1323,9 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         }
     }
 
-    private func switchSheet(to id: String) {
+    private func switchSheet(to id: String, commitEdits: Bool = true) {
         guard id != sheetID, model?.workbook.sheets.contains(where: { $0.id == id }) == true else { return }
-        commitPending()
+        if commitEdits { commitPending() }
         sheetID = id
         seedSelection("")
         expanded.removeAll()

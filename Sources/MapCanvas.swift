@@ -198,6 +198,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private var committedScene: MapScene? { didSet { needsDisplay = true } }
     private var draftScene: MapScene? { didSet { needsDisplay = true } }
     var scene: MapScene? { draftScene ?? committedScene }
+    var documentScene: MapScene? { committedScene }
     var selectedID = "" {
         didSet {
             setAccessibilityValue(scene?.byID[selectedID]?.topic.displayTitle ?? "")
@@ -222,6 +223,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         }
     }
     var isLinking: Bool { linkTool != .off }
+    var isEditing: Bool { field != nil }
     var relationStart: String? {
         if case .connecting(let source) = linkTool { return source }
         return nil
@@ -1995,18 +1997,38 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         delegate?.canvasSelectionChanged(Set(scene.nodes.map(\.id)), primary: selectedID)
     }
 
-    func export(_ type: String) throws -> Data {
-        guard let scene = committedScene, !scene.bounds.isNull else { throw MapFileError.invalidWorkbook }
+    private static func offscreen(_ scene: MapScene, limit: CGFloat, scale preferredScale: CGFloat) throws -> MapCanvas {
+        guard !scene.bounds.isNull else { throw MapFileError.invalidWorkbook }
         let extent = scene.bounds.insetBy(dx: -38, dy: -56)
-        let limit: CGFloat = type == "png" ? 6_000 : 12_000
-        let scale = min(type == "png" ? 1.5 : 1, limit / max(extent.width, extent.height))
-        let size = CGSize(width: ceil(extent.width * scale), height: ceil(extent.height * scale))
+        let scale = min(preferredScale, limit / max(extent.width, extent.height))
+        let size = CGSize(width: min(limit, ceil(extent.width * scale)), height: min(limit, ceil(extent.height * scale)))
         let output = MapCanvas(frame: CGRect(origin: .zero, size: size))
-        output.appearance = NSAppearance(named: .aqua)
-        output.exportMode = true
         output.committedScene = scene
         output.zoom = scale
         output.origin = CGPoint(x: -extent.minX * scale, y: -extent.minY * scale)
+        return output
+    }
+
+    static func preview(_ scene: MapScene, selection: Set<String>, appearance: NSAppearance,
+                        maxDimension: Int) throws -> (data: Data, width: Int, height: Int) {
+        let output = try offscreen(scene, limit: CGFloat(maxDimension), scale: 1.5)
+        output.appearance = appearance
+        output.selectedTopics = selection
+        let width = Int(output.bounds.width), height = Int(output.bounds.height)
+        guard let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                           bytesPerRow: 0, bitsPerPixel: 0) else { throw MapFileError.oversized }
+        image.size = output.bounds.size
+        appearance.performAsCurrentDrawingAppearance { output.cacheDisplay(in: output.bounds, to: image) }
+        guard let data = image.representation(using: .png, properties: [:]) else { throw MapFileError.invalidWorkbook }
+        return (data, width, height)
+    }
+
+    func export(_ type: String) throws -> Data {
+        guard let scene = committedScene else { throw MapFileError.invalidWorkbook }
+        let output = try Self.offscreen(scene, limit: type == "png" ? 6_000 : 12_000, scale: type == "png" ? 1.5 : 1)
+        output.appearance = NSAppearance(named: .aqua)
+        output.exportMode = true
         if type == "pdf" { return output.dataWithPDF(inside: output.bounds) }
         guard let image = output.bitmapImageRepForCachingDisplay(in: output.bounds) else { throw MapFileError.oversized }
         output.cacheDisplay(in: output.bounds, to: image)

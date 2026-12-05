@@ -11,6 +11,12 @@ enum EditorVerification {
 
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--mcp-only") {
+                try verifyMCPTransaction()
+                print("PASS: Native preview and draft input preservation")
+                fflush(stdout)
+                exit(EXIT_SUCCESS)
+            }
             try verifyContainers(at: folder)
             try verifyTimeline(at: folder)
             try verifyInlineFileNaming()
@@ -695,9 +701,12 @@ enum EditorVerification {
     }
 
     private static func verifyMCPTransaction() throws {
-        guard let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(true) as? MindDocument,
-              let editor = document.windowControllers.first as? EditorController else { throw Failure("Cannot open MCP fixture") }
+        guard let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(false) as? MindDocument else {
+            throw Failure("Cannot open MCP fixture")
+        }
         defer { document.close() }
+        document.makeWindowControllers()
+        guard let editor = document.windowControllers.first as? EditorController else { throw Failure("Cannot create MCP test editor") }
         let root = document.workbook.sheets[0].root
         var response: MapObject?
         let operations: [MapObject] = [
@@ -712,6 +721,23 @@ enum EditorVerification {
                    editor.surface.canvas.scene?.byID[root.id]?.topic.title == "AI 编辑验收",
                    "MCP edits the live AppKit canvas and resolves references between operations")
         try expect(document.history.undoActionName == "AI 批量编辑", "A successful batch creates one undo entry")
+        guard let window = editor.window else { throw Failure("Cannot read MCP fixture window") }
+        editor.surface.canvas.beginEditing(plan)
+        guard let field = inlineField(in: editor) else { throw Failure("Cannot edit MCP fixture title") }
+        let responder = window.firstResponder
+        if let input = field.currentEditor() as? NSTextView { input.string = "手工输入中" }
+        else { field.stringValue = "手工输入中" }
+        let calls: [(MozhiMCPTool, MapObject)] = [(.edit, ["operations": operations]), (.focus, ["topicId": root.id]), (.save, [:])]
+        for (tool, fields) in calls {
+            let arguments = fields.merging(["documentId": document.mcpID]) { _, id in id }
+            MCPDocuments.handle(["tool": tool.rawValue, "arguments": arguments]) { response = $0 }
+            try expect((response?["error"] as? String)?.contains("正在手动编辑") == true && window.firstResponder === responder,
+                       "MCP \(tool.rawValue) leaves the current field and first responder alone")
+        }
+        MCPDocuments.handle(["tool": MozhiMCPTool.preview.rawValue, "arguments": ["documentId": document.mcpID]]) { response = $0 }
+        try expect(response?["image"] != nil && inlineField(in: editor) === field && window.firstResponder === responder &&
+                   document.workbook.topic(plan, in: 0)?.title == "计划", "Preview renders during an uncommitted manual edit")
+        editor.surface.canvas.finishEditing(cancel: true)
         document.history.undo()
         try expect(editor.surface.canvas.scene?.byID[plan] == nil && document.workbook.sheets[0].root.title == root.title,
                    "Undo restores the entire batch and updates the visible canvas")

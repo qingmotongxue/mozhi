@@ -1,8 +1,10 @@
+import base64
 import json
 import os
 from pathlib import Path
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,22 @@ class MCPClient:
         result = self.call("tools/call", {"name": "mozhi_" + name, "arguments": arguments})
         assert result.get("isError", False) == fails, result
         return result["content"][0]["text"] if fails else result["structuredContent"]
+
+    def preview(self, *, max_dimension=1200, **arguments):
+        result = self.call("tools/call", {"name": "mozhi_preview_map", "arguments": {
+            "maxDimension": max_dimension, **arguments,
+        }})
+        assert not result.get("isError", False), result["content"][0]
+        summary = result["structuredContent"]
+        text, image = result["content"]
+        assert json.loads(text["text"]) == summary
+        assert image["type"] == "image" and image["mimeType"] == "image/png"
+        png = base64.b64decode(image["data"], validate=True)
+        assert png[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+        width, height = struct.unpack_from(">II", png, 16)
+        assert (width, height) == (summary["width"], summary["height"])
+        assert 0 < max(width, height) <= max_dimension
+        return summary, png
 
     def close(self):
         self.process.stdin.close()
@@ -82,8 +100,9 @@ def verify_legacy(binary, environment, folder):
         assert ready["protocolVersion"] == "2025-11-25"
         assert ready["serverInfo"]["name"] == "mozhi"
         tools = client.call("tools/list")["tools"]
-        assert len(tools) == 7 and client.tool("list_documents")["documents"] == []
+        assert len(tools) == 9 and client.tool("list_documents")["documents"] == []
         document = client.tool("create_document", title="原生 MCP 联动验收")
+        assert document["windowVisible"] is False
         document_id = document["documentId"]
         root = document["sheets"][0]["rootTopicId"]
         updated = client.tool(
@@ -101,9 +120,15 @@ def verify_legacy(binary, environment, folder):
         )
         assert updated["revision"] == document["revision"] + 1
         focus = client.tool("focus_topic", documentId=document_id, topicId=updated["refs"]["review"])
-        assert focus["topicId"] == updated["refs"]["review"]
+        assert focus["topicId"] == updated["refs"]["review"] and focus["windowVisible"] is False
         active = client.tool("list_documents")["documents"][0]
-        assert active["selectedTopicIds"] == [focus["topicId"]]
+        assert active["selectedTopicIds"] == [focus["topicId"]] and active["windowVisible"] is False
+        summary, light = client.preview(documentId=document_id, theme="light", max_dimension=480)
+        dark_summary, dark = client.preview(documentId=document_id, theme="dark", max_dimension=480)
+        assert summary == dark_summary and summary["revision"] == updated["revision"]
+        assert summary["windowVisible"] is False and light != dark
+        (folder / "mcp-canvas-light.png").write_bytes(light)
+        (folder / "mcp-canvas-dark.png").write_bytes(dark)
         view = client.tool("read_map", documentId=document_id, depth=5, limit=30)
         assert view["layout"] == "timeline" and view["topics"][0]["topicId"] == root
         assert view["relationships"][0]["title"] == "完成后"
@@ -125,20 +150,22 @@ def verify_legacy(binary, environment, folder):
         stale = client.tool("edit_map", fails=True, documentId=document_id, expectedRevision=document["revision"],
                             operations=[{"op": "rename_sheet", "title": "过期变更"}])
         assert "已变更" in stale
+        assert "请先保存" in client.tool("close_document", documentId=document_id, fails=True)
 
         destination = folder / "MCP 验收.xmind"
         if destination.exists():
             destination.unlink()
         saved = client.tool("save_document", documentId=document_id, path=str(destination))
-        assert not saved["dirty"] and destination.is_file()
+        assert not saved["dirty"] and saved["windowVisible"] is False and destination.is_file()
         with zipfile.ZipFile(destination) as archive:
             assert json.loads(archive.read("content.json"))[0]["rootTopic"]["title"] == "原生 MCP 联动验收"
         reopened = client.tool("open_document", path=str(destination))
-        assert reopened["documentId"] == document_id
+        assert reopened["documentId"] == document_id and reopened["windowVisible"] is False
         other = folder / "MCP 旧版验收.xmind"
         shutil.copyfile(folder / "legacy-original.xmind", other)
         legacy = client.tool("open_document", path=str(other))
-        assert legacy["documentId"] != document_id
+        assert legacy["documentId"] != document_id and legacy["windowVisible"] is False
+        assert "指定文档 ID" in client.tool("read_map", fails=True)
         client.tool("edit_map", documentId=legacy["documentId"], operations=[
             {"op": "update_topic", "topicId": legacy["sheets"][0]["rootTopicId"], "title": "旧版 XMind MCP 验收"},
         ])
@@ -148,7 +175,7 @@ def verify_legacy(binary, environment, folder):
         before = destination.read_bytes()
         client.tool("save_document", fails=True, documentId=legacy["documentId"], path=str(destination))
         assert destination.read_bytes() == before
-        print("PASS: stdio handshake, live batch edits, focus, revisions, rollback, search, and modern/legacy XMind saves")
+        print("PASS: stdio, headless create/open/focus, unsaved PNG in both themes, rollback, search and XMind saves")
     finally:
         client.close()
 
@@ -161,7 +188,11 @@ def verify_modern(binary, environment):
         assert discovered["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "mozhi"
         listed = client.call("tools/list")
         assert listed["resultType"] == "complete" and listed["ttlMs"] > 0
-        assert len(client.tool("list_documents")["documents"]) == 2
+        documents = client.tool("list_documents")["documents"]
+        assert len(documents) == 2 and all(item["windowVisible"] is False for item in documents)
+        for document in documents:
+            assert client.tool("close_document", documentId=document["documentId"])["closed"] is True
+        assert client.tool("list_documents")["documents"] == []
         print("PASS: 2026-07-28 stateless discovery and calls on the same live documents")
     finally:
         client.close()
