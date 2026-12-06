@@ -132,6 +132,10 @@ struct MapScene {
     }
 
     struct Boundary {
+        static let padding: CGFloat = 12
+        static let labelInset: CGFloat = 7
+        static let labelOverlap: CGFloat = 1
+
         let selection: CanvasAnnotation
         let rect: CGRect
         let title: String
@@ -146,7 +150,7 @@ struct MapScene {
             label = AnnotationLabel(title)
         }
 
-        var titleAnchor: CGPoint { CGPoint(x: rect.minX + 7, y: rect.minY + 1) }
+        var titleAnchor: CGPoint { CGPoint(x: rect.minX + Self.labelInset, y: rect.minY + Self.labelOverlap) }
         var titleRect: CGRect {
             label.frame(at: titleAnchor, centered: false)
         }
@@ -191,6 +195,8 @@ struct MapScene {
     let layout: MapLayout
     private let branchColors: [String: Int]
     private typealias MakeMetric = (MapObject, Int, Bool) -> Metric
+    private typealias IndexedBranch = (index: Int, metric: Metric)
+    private typealias PlacedBranch = (index: Int, metric: Metric, offset: CGFloat)
 
     init(sheet: MapObject, expanded: Set<String>, branchColors: [String: Int] = [:], image: (String) -> NSImage?) {
         self.init(sheet: sheet, expanded: expanded, branchColors: branchColors) {
@@ -237,18 +243,18 @@ struct MapScene {
         put(rootMetric, center: .zero, parent: nil, color: 0, direction: rootDirection)
         if !root.isFolded || expanded.contains(root.id) {
             let attached = root.children()
-            let children = attached.enumerated().map { (index, topic) in
+            let children: [IndexedBranch] = attached.enumerated().map { (index, topic) in
                 (index, measure(topic, depth: 1, vertical: vertical || layout == .timeline, expanded: expanded,
                                 makeMetric: makeMetric))
             }
             switch layout {
             case .balanced:
                 let split = root.rightTopicCount
-                place(Array(children.prefix(split)), parent: rootMetric.id, direction: .right, color: nil)
-                place(Array(children.suffix(from: split)).reversed(), parent: rootMetric.id, direction: .left, color: nil)
-            case .right: place(children, parent: rootMetric.id, direction: .right, color: nil)
-            case .left: place(children, parent: rootMetric.id, direction: .left, color: nil)
-            case .down: place(children, parent: rootMetric.id, direction: .down, color: nil)
+                placeRootBranches(Array(children.prefix(split)), parent: root, direction: .right)
+                placeRootBranches(Array(children.suffix(from: split).reversed()), parent: root, direction: .left)
+            case .right: placeRootBranches(children, parent: root, direction: .right)
+            case .left: placeRootBranches(children, parent: root, direction: .left)
+            case .down: placeRootBranches(children, parent: root, direction: .down)
             case .timeline: placeTimeline(children, root: root)
             }
         }
@@ -297,7 +303,7 @@ struct MapScene {
         let image: NSImage?
         let imageSize: CGSize
         let widthWithoutImage: CGFloat
-        var children: [Metric] = []
+        var children: [PlacedBranch] = []
         var span: CGFloat = 0
 
         var id: String { topic.id }
@@ -362,17 +368,74 @@ struct MapScene {
                          makeMetric: MakeMetric) -> Metric {
         let folded = topic.isFolded && !expanded.contains(topic.id)
         let metric = makeMetric(topic, depth, folded)
+        metric.span = vertical ? metric.size.width : metric.size.height
         if !folded {
-            metric.children = topic.children().map {
-                measure($0, depth: depth + 1, vertical: vertical, expanded: expanded, makeMetric: makeMetric)
+            let branches: [IndexedBranch] = topic.children().enumerated().map { index, child in
+                (index, measure(child, depth: depth + 1, vertical: vertical, expanded: expanded, makeMetric: makeMetric))
             }
+            let row = arrange(branches, parent: topic, vertical: vertical, gap: vertical ? 20 : 12)
+            metric.children = row.branches
+            metric.span = max(metric.span, row.span)
         }
-        let line = metric.children.map(\.span).reduce(0, +) + gap(vertical: vertical) * CGFloat(max(0, metric.children.count - 1))
-        metric.span = max(vertical ? metric.size.width : metric.size.height, line)
         return metric
     }
 
-    private func gap(vertical: Bool) -> CGFloat { vertical ? 20 : 12 }
+    private func boundaryRanges(of topic: MapObject) -> [(range: ClosedRange<Int>, record: MapObject)] {
+        guard let records = topic["boundaries"] as? [MapObject] else { return [] }
+        let count = topic.children().count
+        return records.compactMap { record in
+            guard let range = (record["range"] as? String).flatMap(parseBranchRange),
+                  range.lowerBound >= 0, range.upperBound < count else { return nil }
+            return (range, record)
+        }
+    }
+
+    private func arrange(_ branches: [IndexedBranch], parent: MapObject, vertical: Bool,
+                         gap: CGFloat) -> (span: CGFloat, branches: [PlacedBranch]) {
+        guard let first = branches.first?.index, let last = branches.last?.index else { return (0, []) }
+        var span: CGFloat = 0
+        var centers = branches.map { branch -> CGFloat in
+            let center = span + branch.metric.span / 2
+            span += branch.metric.span + gap
+            return center
+        }
+        span -= gap
+
+        let boundaries = boundaryRanges(of: parent)
+        if !boundaries.isEmpty {
+            var before = [CGFloat](repeating: 0, count: branches.count)
+            var after = before
+            for (range, record) in boundaries {
+                let low = max(range.lowerBound, min(first, last))
+                let high = min(range.upperBound, max(first, last))
+                guard low <= high else { continue }
+                // Balanced maps show the left-hand sibling range in reverse order.
+                let start = first <= last ? low - first : first - high
+                let end = first <= last ? high - first : first - low
+                let padding = Boundary.padding
+                let captionHeight = vertical ? 0 : AnnotationLabel.height - Boundary.labelOverlap
+                before[start] = max(before[start], padding + captionHeight)
+                var captionOverflow: CGFloat = 0
+                if vertical {
+                    let memberWidths = branches[start].metric.size.width + branches[end].metric.size.width
+                    let frameWidth = centers[end] - centers[start] + memberWidths / 2 + 2 * padding
+                    captionOverflow = max(0, Boundary.labelInset + AnnotationLabel(record.title).width - frameWidth)
+                }
+                after[end] = max(after[end], padding + captionOverflow)
+            }
+            var reserved: CGFloat = 0
+            for index in branches.indices {
+                reserved += before[index]
+                centers[index] += reserved
+                reserved += after[index]
+            }
+            span += reserved
+        }
+        let placements: [PlacedBranch] = zip(branches, centers).map { branch, center in
+            (branch.index, branch.metric, center - span / 2)
+        }
+        return (span, placements)
+    }
 
     func foldDirection(for node: Node) -> Direction {
         if node.depth == 0 && layout == .balanced && !node.topic.children().isEmpty && node.topic.rightTopicCount == 0 {
@@ -381,23 +444,24 @@ struct MapScene {
         return node.direction
     }
 
-    private mutating func place<S: Sequence>(_ entries: S, parent id: String, direction: Direction, color: Int?)
-        where S.Element == (Int, Metric) {
+    private mutating func placeRootBranches(_ branches: [IndexedBranch], parent: MapObject, direction: Direction) {
+        let vertical = direction.isVertical
+        let row = arrange(branches, parent: parent, vertical: vertical, gap: vertical ? 36 : 35)
+        place(row.branches, parent: parent.id, direction: direction, color: nil)
+    }
+
+    private mutating func place(_ children: [PlacedBranch], parent id: String, direction: Direction, color: Int?) {
         guard let p = byID[id] else { return }
-        let children = Array(entries)
         let sharesStem = children.count > 1
         if sharesStem {
             let stem = Edge(from: id, to: nil, direction: direction)
             edges.append(stem)
             if foldAnchors[id] == nil { foldAnchors[id] = .branch(stem) }
         }
-        let vertical = direction.isVertical
-        let gap = p.depth == 0 ? (vertical ? 36.0 : 35.0) : self.gap(vertical: vertical)
-        let span = children.map { $0.1.span }.reduce(0, +) + gap * CGFloat(max(0, children.count - 1))
-        var cross = (vertical ? p.rect.midX : p.rect.midY) - span / 2
-        for (index, child) in children {
-            let axisGap = p.depth == 0 ? 75.0 : 54.0
-            let mid = cross + child.span / 2
+        let axisGap = p.depth == 0 ? 75.0 : 54.0
+        let center = direction.isVertical ? p.rect.midX : p.rect.midY
+        for (index, child, offset) in children {
+            let mid = center + offset
             let point: CGPoint
             switch direction {
             case .right: point = CGPoint(x: p.rect.maxX + axisGap + child.size.width / 2, y: mid)
@@ -407,21 +471,20 @@ struct MapScene {
             }
             plot(child, center: point, parent: id, direction: direction,
                  color: color ?? branchColors[child.id] ?? index % MapColors.branch.count, startsAtStem: sharesStem)
-            cross += child.span + gap
         }
     }
 
-    private mutating func placeTimeline(_ entries: [(Int, Metric)], root: MapObject) {
+    private mutating func placeTimeline(_ entries: [IndexedBranch], root: MapObject) {
         guard let start = byID[root.id] else { return }
         let direction: Direction = root["structureClass"] as? String == "org.xmind.ui.timeline.horizontal.down" ? .down : .up
-        var nextX = start.rect.maxX + 42
+        let row = arrange(entries, parent: root, vertical: true, gap: 38)
+        let centerX = start.rect.maxX + 42 + row.span / 2
         var predecessor = start.id
-        for (index, event) in entries {
-            let center = CGPoint(x: nextX + event.span / 2, y: start.rect.midY)
+        for (index, event, offset) in row.branches {
+            let center = CGPoint(x: centerX + offset, y: start.rect.midY)
             plot(event, center: center, parent: root.id, direction: direction,
                  color: branchColors[event.id] ?? index % MapColors.branch.count, axisPredecessor: predecessor)
             predecessor = event.id
-            nextX += event.span + 38
         }
     }
 
@@ -435,8 +498,7 @@ struct MapScene {
             if edge.from == parent && foldAnchors[parent] == nil { foldAnchors[parent] = .branch(edge) }
         }
         if !metric.children.isEmpty {
-            place(metric.children.enumerated().map { ($0.offset, $0.element) },
-                  parent: metric.id, direction: direction, color: color)
+            place(metric.children, parent: metric.id, direction: direction, color: color)
         }
     }
 
@@ -508,14 +570,13 @@ struct MapScene {
 
     private mutating func collectBoundaries(using branchAreas: [String: CGRect]) {
         for node in nodes {
-            guard let records = node.topic["boundaries"] as? [MapObject] else { continue }
+            let ranges = boundaryRanges(of: node.topic)
+            guard !ranges.isEmpty else { continue }
             let children = node.topic.children()
-            for record in records {
-                guard let range = (record["range"] as? String).flatMap(parseBranchRange),
-                      range.lowerBound >= 0, range.upperBound < children.count else { continue }
+            for (range, record) in ranges {
                 let grouped = children[range].compactMap { branchAreas[$0.id] }.reduce(CGRect.null) { $0.union($1) }
                 guard !grouped.isNull else { continue }
-                let area = grouped.insetBy(dx: -12, dy: -12)
+                let area = grouped.insetBy(dx: -Boundary.padding, dy: -Boundary.padding)
                 let selection = CanvasAnnotation.boundary(id: record.id, owner: node.id)
                 let boundary = Boundary(selection: selection, rect: area, title: record.title, color: node.color)
                 boundaries.append(boundary)

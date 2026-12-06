@@ -11,6 +11,13 @@ enum EditorVerification {
 
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--boundary-spacing") {
+                try verifyBoundarySpacing(at: folder)
+                try verifyTimeline(at: folder)
+                print("PASS: Boundary spacing and timeline layouts")
+                fflush(stdout)
+                exit(EXIT_SUCCESS)
+            }
             if CommandLine.arguments.contains("--mcp-only") {
                 try verifyMCPTransaction()
                 print("PASS: Native preview and draft input preservation")
@@ -19,6 +26,7 @@ enum EditorVerification {
             }
             try verifyContainers(at: folder)
             try verifyTimeline(at: folder)
+            try verifyBoundarySpacing(at: folder)
             try verifyInlineFileNaming()
             try verifyRootFolding(at: folder)
             try verifyInsertedAssets(at: folder)
@@ -35,6 +43,85 @@ enum EditorVerification {
 
     private static func expect(_ condition: Bool, _ message: String) throws {
         if !condition { throw Failure(message) }
+    }
+
+    private static func verifyBoundarySpacing(at folder: URL) throws {
+        var upper = newTopic("选款验证")
+        let lastUpper = newTopic("子主题 3")
+        upper.setChildren(["目标人群", "购买场景", "竞品差异", "子主题 1", "子主题 2"].map(newTopic) + [lastUpper])
+        var lower = newTopic("上市节奏")
+        let lowerChildren = ["素材预热", "首轮试卖", "达标放量"].map(newTopic)
+        lower.setChildren(lowerChildren)
+        let boundary: MapObject = ["id": "launch-check", "range": "(0,2)", "class": "boundary", "title": "上市检查"]
+        var root = newTopic("新品上市")
+        root["structureClass"] = MapLayout.right.rawValue
+        root.setChildren([upper, lower])
+
+        func scene(_ root: MapObject) -> MapScene {
+            MapScene(sheet: newSheet("外框间距", root: root), expanded: []) { _ in nil }
+        }
+
+        let plain = scene(root)
+        lower["boundaries"] = [boundary]
+        root.setChildren([upper, lower])
+        let framed = scene(root)
+        guard let plainAbove = plain.byID[lastUpper.id]?.rect, let plainBelow = plain.byID[lowerChildren[0].id]?.rect,
+              let above = framed.byID[lastUpper.id]?.rect, let framedBoundary = framed.boundaries.first else {
+            throw Failure("Missing neighboring branches for the boundary spacing fixture")
+        }
+        let ordinaryGap = plainBelow.minY - plainAbove.maxY
+        try expect(ordinaryGap >= 34 && framedBoundary.titleRect.minY - above.maxY >= ordinaryGap - 0.5,
+                   "An outer frame and its title keep the ordinary separation from the previous subtree")
+        let workbook = Workbook(sheets: [newSheet("外框间距", root: root)])
+        try XMindFile().encode(workbook).write(to: folder.appendingPathComponent("outer-frame-spacing.xmind"), options: .atomic)
+
+        lower["boundaries"] = [boundary.merging(["title": ""]) { _, title in title }]
+        root.setChildren([upper, lower])
+        try expect(scene(root).nodes.map(\.rect) == framed.nodes.map(\.rect),
+                   "An empty name reserves room for the inline title and avoids jumping when named")
+        lower["branch"] = "folded"
+        root.setChildren([upper, lower])
+        let folded = scene(root)
+        lower["boundaries"] = nil
+        root.setChildren([upper, lower])
+        try expect(folded.boundaries.isEmpty && folded.nodes.map(\.rect) == scene(root).nodes.map(\.rect),
+                   "A hidden frame and its children take no space when folded")
+
+        let before = newTopic("前一个主题"), after = newTopic("后一个主题")
+        let members = [newTopic("素材"), newTopic("库存")]
+        var branch = newTopic("上线检查")
+        branch.setChildren([before] + members + [after])
+        branch["boundaries"] = [boundary.merging(["range": "(1,2)"]) { _, range in range }]
+        root.setChildren([branch])
+        let siblingScene = scene(root)
+        guard let frame = siblingScene.boundaries.first, let first = siblingScene.byID[before.id]?.rect,
+              let second = siblingScene.byID[members[0].id]?.rect, let third = siblingScene.byID[members[1].id]?.rect,
+              let fourth = siblingScene.byID[after.id]?.rect else { throw Failure("Missing same-parent boundary fixture") }
+        try expect(frame.titleRect.minY - first.maxY >= 11.5 && fourth.minY - frame.rect.maxY >= 11.5 &&
+                   abs(third.minY - second.maxY - 12) < 0.5, "Only the outside of a sibling range reserves extra room")
+
+        let right = newTopic("右侧主题")
+        root["structureClass"] = MapLayout.balanced.rawValue
+        root.setChildren([right, before] + members + [after])
+        root["mozhiRightTopicCount"] = 1
+        root["boundaries"] = [boundary.merging(["range": "(2,3)"]) { _, range in range }]
+        let balanced = scene(root)
+        guard let reversedFrame = balanced.boundaries.first, let top = balanced.byID[after.id]?.rect,
+              let bottom = balanced.byID[before.id]?.rect else { throw Failure("Missing reversed sibling ranges") }
+        try expect(reversedFrame.titleRect.minY - top.maxY >= 34.5 && bottom.minY - reversedFrame.rect.maxY >= 34.5,
+                   "The left side of a balanced map reserves space in its display order")
+
+        root.setChildren([before, after])
+        root["boundaries"] = [boundary.merging(["range": "(0,0)", "title": "上架前统一核对素材库存价格和客服口径"]) { _, value in value }]
+        for (layout, gap) in [(MapLayout.down, 36.0), (.timeline, 38.0)] {
+            root["structureClass"] = layout.rawValue
+            let horizontal = scene(root)
+            guard let frame = horizontal.boundaries.first, let neighbor = horizontal.byID[after.id]?.rect else {
+                throw Failure("Missing horizontal boundary layout fixture")
+            }
+            try expect(frame.titleRect.maxX > frame.rect.maxX && neighbor.minX - frame.titleRect.maxX >= gap - 0.5,
+                       "A long title keeps the next \(layout.title) branch clear")
+        }
     }
 
     private static func verifyContainers(at folder: URL) throws {
