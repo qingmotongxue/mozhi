@@ -50,6 +50,32 @@ struct MapScene {
         var isVertical: Bool { self == .down || self == .up }
     }
 
+    // Multiline topics use the same TextKit layout as the native field editor.
+    final class WrappedTitle {
+        private let storage: NSTextStorage
+        private let manager = NSLayoutManager()
+        private let container: NSTextContainer
+        let height: CGFloat
+
+        init(_ text: NSAttributedString, width: CGFloat) {
+            storage = NSTextStorage(attributedString: text)
+            container = NSTextContainer(size: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            storage.addLayoutManager(manager)
+            manager.addTextContainer(container)
+            manager.ensureLayout(for: container)
+            height = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
+        }
+
+        func draw(in rect: CGRect) {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+            manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: container),
+                               at: CGPoint(x: rect.midX - container.size.width / 2, y: rect.minY))
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
     struct Node {
         let topic: MapObject
         let parent: String?
@@ -60,6 +86,7 @@ struct MapScene {
         let folded: Bool
         let titleHeight: CGFloat
         let displayText: NSAttributedString
+        let wrappedTitle: WrappedTitle?
         let image: NSImage?
         let imageSize: CGSize
         let widthWithoutImage: CGFloat
@@ -94,7 +121,8 @@ struct MapScene {
         }
         func at(_ rect: CGRect) -> Node {
             Node(topic: topic, parent: parent, rect: rect, depth: depth, color: color, direction: direction,
-                 folded: folded, titleHeight: titleHeight, displayText: displayText, image: image, imageSize: imageSize,
+                 folded: folded, titleHeight: titleHeight, displayText: displayText, wrappedTitle: wrappedTitle,
+                 image: image, imageSize: imageSize,
                  widthWithoutImage: widthWithoutImage)
         }
     }
@@ -299,6 +327,7 @@ struct MapScene {
         let size: CGSize
         let titleHeight: CGFloat
         let displayText: NSAttributedString
+        let wrappedTitle: WrappedTitle?
         let folded: Bool
         let image: NSImage?
         let imageSize: CGSize
@@ -316,26 +345,30 @@ struct MapScene {
                 size = measured.rect.size
                 titleHeight = measured.titleHeight
                 displayText = measured.displayText
+                wrappedTitle = measured.wrappedTitle
                 self.image = measured.image
                 imageSize = measured.imageSize
                 widthWithoutImage = measured.widthWithoutImage
                 return
             }
-            let title = String(topic.displayTitle.prefix(800))
             let font = NSFont.systemFont(ofSize: depth == 0 ? 23 : (depth == 1 ? 15 : 13.5),
                                          weight: depth < 2 ? .semibold : .medium)
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byTruncatingTail
+            paragraph.lineBreakMode = .byWordWrapping
+            // AppKit can substitute a CJK font with a shorter line box when measuring offscreen.
+            // Reserve the system font's full line height in both the canvas and its field editor.
+            paragraph.minimumLineHeight = ceil(font.ascender) + ceil(-font.descender) + ceil(font.leading)
             paragraph.lineSpacing = 1
             paragraph.alignment = .center
             let style: [NSAttributedString.Key: Any] = [
                 .font: font, .foregroundColor: depth == 0 ? NSColor.white : MapColors.ink,
                 .paragraphStyle: paragraph
             ]
-            displayText = NSAttributedString(string: title, attributes: style)
+            displayText = NSAttributedString(string: topic.displayTitle, attributes: style)
             let maxWidth: CGFloat = depth == 0 ? 260 : 206
-            let measured = displayText.boundingRect(with: CGSize(width: maxWidth, height: 1_000),
-                                                    options: [.usesLineFragmentOrigin, .usesFontLeading])
+            let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+            let unbounded = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            let natural = displayText.boundingRect(with: unbounded, options: options)
             let labelText = topic.labels.joined(separator: " · ")
             let labelsWidth = min(maxWidth, (labelText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10)]).width)
             let flags = (topic.noteText.isEmpty ? 0 : 1) + (topic.link.isEmpty ? 0 : 1) + (topic.markerIDs.isEmpty ? 0 : 1)
@@ -353,12 +386,16 @@ struct MapScene {
             } else {
                 imageSize = .zero
             }
-            titleHeight = max(17, min(ceil(measured.height), depth == 0 ? 90 : 64))
             let minimumWidth: CGFloat = depth == 0 ? 154 : (depth == 1 ? 104 : 80)
             let inset: CGFloat = (depth == 0 ? 42 : 24) + CGFloat(flags * 15)
             let minimumHeight: CGFloat = depth == 0 ? 60 : (depth == 1 ? 38 : 32)
-            widthWithoutImage = max(minimumWidth, max(ceil(measured.width), labelsWidth) + inset)
-            size = CGSize(width: max(widthWithoutImage, imageSize.width + inset),
+            widthWithoutImage = max(minimumWidth, max(min(ceil(natural.width), maxWidth), labelsWidth) + inset)
+            let width = max(widthWithoutImage, imageSize.width + inset)
+            let titleWidth = width - inset
+            let wraps = natural.width > titleWidth || displayText.string.rangeOfCharacter(from: .newlines) != nil
+            wrappedTitle = wraps ? WrappedTitle(displayText, width: titleWidth) : nil
+            titleHeight = max(17, ceil(wrappedTitle?.height ?? natural.height))
+            size = CGSize(width: width,
                           height: max(minimumHeight, titleHeight + (depth == 0 ? 24 : 14))
                             + (labelText.isEmpty ? 0 : 15) + (image == nil ? 0 : imageSize.height + MapScene.imageGap))
         }
@@ -508,7 +545,8 @@ struct MapScene {
                                      width: metric.size.width, height: metric.size.height),
                         depth: metric.depth, color: color, direction: direction,
                         folded: metric.folded, titleHeight: metric.titleHeight,
-                        displayText: metric.displayText, image: metric.image, imageSize: metric.imageSize,
+                        displayText: metric.displayText, wrappedTitle: metric.wrappedTitle,
+                        image: metric.image, imageSize: metric.imageSize,
                         widthWithoutImage: metric.widthWithoutImage)
         nodes.append(node)
         byID[node.id] = node

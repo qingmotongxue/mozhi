@@ -346,8 +346,7 @@ final class OutlineTopicCell: NSTableCellView {
     static func rowHeight(title: String, depth: Int, width: CGFloat) -> CGFloat {
         let font = titleFont(depth: depth, reading: true)
         let column = max(20, width - markerX(depth: depth, reading: true) - 31)
-        let text = String(title.prefix(800)) as NSString
-        let size = text.boundingRect(with: CGSize(width: column, height: 2_000),
+        let size = (title as NSString).boundingRect(with: CGSize(width: column, height: CGFloat.greatestFiniteMagnitude),
                                      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
         return max(depth == 0 ? 55 : 34, ceil(size.height) + 14)
     }
@@ -355,9 +354,11 @@ final class OutlineTopicCell: NSTableCellView {
     func show(title: String, depth: Int, childCount: Int, folded: Bool, reading: Bool) {
         self.reading = reading
         markerX = Self.markerX(depth: depth, reading: reading)
-        heading.stringValue = reading ? String(title.prefix(800)) : title.components(separatedBy: .newlines).joined(separator: " ")
+        heading.stringValue = reading ? title : title.components(separatedBy: .newlines).joined(separator: " ")
         heading.font = Self.titleFont(depth: depth, reading: reading)
+        heading.cell?.usesSingleLineMode = !reading
         heading.cell?.wraps = reading
+        heading.maximumNumberOfLines = reading ? 0 : 1
         heading.lineBreakMode = reading ? .byWordWrapping : .byTruncatingTail
         let symbol: String
         if depth == 0 && (!reading || childCount == 0) { symbol = "circle.inset.filled" }
@@ -457,7 +458,7 @@ final class EditorSurface: EditorPlane {
     let canvas = MapCanvas()
     let outline = OutlineTable()
     let search = NSSearchField()
-    let outlineHeading = editorLabel("大纲", size: 14, weight: .semibold)
+    let outlineTab = EditorButton("大纲", icon: "list.bullet.indent", help: "显示当前导图的大纲")
     let outlineCount = editorLabel("", size: 11, color: MapColors.secondary)
     let sidebar = EditorPlane(color: MapColors.sidebar)
     private let toolbar = EditorToolbar(color: MapColors.chrome)
@@ -465,6 +466,7 @@ final class EditorSurface: EditorPlane {
     let documentName = EditorButton("未命名", help: "双击文件名进行命名或重命名")
     let documentNameField = NSTextField()
     let newFile = EditorButton("", icon: "plus.rectangle", help: "新建文档 ⌘N")
+    let recentFiles = EditorButton("最近打开", icon: "clock", help: "最近打开 ⇧⌘O")
     let openFile = EditorButton("", icon: "folder", help: "打开 .xmind ⌘O")
     let child = EditorButton("子主题", icon: "plus", help: "添加子主题 Tab", primary: true)
     let sibling = EditorButton("同级主题", icon: "arrow.turn.down.right", help: "添加同级主题 Return")
@@ -473,7 +475,7 @@ final class EditorSurface: EditorPlane {
     let boundary = EditorButton("外框", icon: "rectangle.dashed", help: "为选中的分支添加外框")
     let insertContent = EditorButton("插入", icon: "paperclip", help: "插入图片或文件")
     let layoutChoice = EditorButton("", icon: "rectangle.3.group", help: "更改导图布局")
-    let toggleOutline = EditorButton("", icon: "sidebar.left", help: "显示或隐藏大纲侧栏")
+    let toggleOutline = EditorButton("", icon: "sidebar.left", help: "显示或隐藏侧栏")
     let toggleOutlineView = EditorButton("", icon: "list.bullet", help: "切换到大纲视图 ⌘3")
     let toggleAppearance = EditorButton("", icon: "moon", help: "开启夜间模式")
     let aiConnection: EditorButton = {
@@ -507,6 +509,15 @@ final class EditorSurface: EditorPlane {
             needsLayout = true
         }
     }
+    var recentSidebar: RecentSidebar? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let recentSidebar { sidebar.addSubview(recentSidebar) }
+            needsLayout = true
+        }
+    }
+    var recentSelected = false { didSet { needsLayout = true } }
+    var showsRecents: Bool { outlineVisible && recentSelected }
     var outlineVisible = true { didSet { needsLayout = true } }
     var isOutlineMode = false {
         didSet {
@@ -560,7 +571,7 @@ final class EditorSurface: EditorPlane {
         [canvas, sidebar, toolbar, footer, topRule, bottomRule, sideRule, clipboardFeedback].forEach { addSubview($0) }
         [documentName, documentNameField, newFile, openFile, toolbarRule, child, sibling, summary, boundary, relation, insertContent,
          layoutChoice, toggleOutline, toggleOutlineView, toggleAppearance, aiConnection, share].forEach { toolbar.addSubview($0) }
-        [outlineHeading, outlineCount, search, scroll].forEach { sidebar.addSubview($0) }
+        [outlineTab, recentFiles, outlineCount, search, scroll].forEach { sidebar.addSubview($0) }
         [tabPlus, tabMenu, tabNameField, zoomOut, zoomLabel, zoomIn, fit, status].forEach { footer.addSubview($0) }
         documentName.opensOnDoubleClick = true
         documentName.alignment = .center
@@ -586,6 +597,8 @@ final class EditorSurface: EditorPlane {
         tabNameField.isHidden = true
         zoomLabel.alignment = .center
         zoomLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        outlineTab.setAccessibilityLabel("大纲")
+        recentFiles.setAccessibilityLabel("最近打开")
         outlineCount.alignment = .right
         search.placeholderString = "查找主题"
         search.sendsSearchStringImmediately = true
@@ -714,7 +727,7 @@ final class EditorSurface: EditorPlane {
         sidebar.frame = CGRect(x: 0, y: toolHeight, width: isOutlineMode ? w : left, height: body)
         canvas.isHidden = isOutlineMode
         canvas.frame = CGRect(x: left, y: toolHeight, width: max(0, w - left), height: body)
-        sideRule.isHidden = !outlineVisible || isOutlineMode
+        sideRule.isHidden = !outlineVisible || (isOutlineMode && !showsRecents)
         sideRule.frame = CGRect(x: left - 1, y: toolHeight, width: 1, height: body)
         topicInfoFields?.frame = CGRect(x: 0, y: toolHeight + body, width: w, height: infoHeight)
 
@@ -749,18 +762,33 @@ final class EditorSurface: EditorPlane {
     }
 
     private func layoutOutline(width: CGFloat, height: CGFloat, sidebarWidth: CGFloat) {
-        outlineHeading.isHidden = isOutlineMode
+        outlineTab.frame = CGRect(x: 9, y: 9, width: 56, height: 27)
+        recentFiles.frame = CGRect(x: 68, y: 9, width: 83, height: 27)
+        outlineTab.activate(!showsRecents)
+        recentFiles.activate(showsRecents)
+        outlineTab.setAccessibilityValue(showsRecents ? 0 : 1)
+        recentFiles.setAccessibilityValue(showsRecents ? 1 : 0)
+        recentSidebar?.isHidden = !showsRecents
+        if showsRecents {
+            recentSidebar?.frame = CGRect(x: 0, y: 45, width: sidebarWidth - 1, height: max(0, height - 45))
+        }
+        recentSidebar?.setPresented(showsRecents)
+        let showTopics = isOutlineMode || !showsRecents
+        search.isHidden = !showTopics
+        scroll.isHidden = !showTopics
+        outlineCount.isHidden = !showTopics
+        guard showTopics else { return }
         if isOutlineMode {
-            let readingWidth = max(1, min(760, width - 60))
-            let leading = (width - readingWidth) / 2
-            search.frame = CGRect(x: leading + 16, y: 18, width: 224, height: 27)
-            outlineCount.frame = CGRect(x: leading + readingWidth - 128, y: 23, width: 112, height: 17)
-            scroll.frame = CGRect(x: leading, y: 58, width: readingWidth, height: max(0, height - 66))
+            let left = showsRecents ? sidebarWidth : 0
+            let readingWidth = max(1, min(760, width - left - 60))
+            let leading = left + (width - left - readingWidth) / 2
+            search.frame = CGRect(x: max(167, leading + 16), y: 11, width: 224, height: 27)
+            outlineCount.frame = CGRect(x: leading + readingWidth - 128, y: 16, width: 112, height: 17)
+            scroll.frame = CGRect(x: leading, y: 53, width: readingWidth, height: max(0, height - 61))
         } else {
-            outlineHeading.frame = CGRect(x: 15, y: 16, width: 75, height: 18)
-            outlineCount.frame = CGRect(x: 91, y: 20, width: 112, height: 15)
-            search.frame = CGRect(x: 13, y: 47, width: 192, height: 27)
-            scroll.frame = CGRect(x: 0, y: 85, width: max(0, sidebarWidth - 1), height: max(0, height - 95))
+            outlineCount.frame = CGRect(x: 150, y: 16, width: 63, height: 16)
+            search.frame = CGRect(x: 12, y: 45, width: 194, height: 26)
+            scroll.frame = CGRect(x: 0, y: 80, width: max(0, sidebarWidth - 1), height: max(0, height - 88))
         }
         let tableWidth = max(1, scroll.contentSize.width)
         let rowCount = outline.numberOfRows

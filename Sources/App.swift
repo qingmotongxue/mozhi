@@ -10,6 +10,7 @@ enum MozhiApp {
             return
         }
         let app = NSApplication.shared
+        let documents = RecentDocumentController()
         let delegate = MozhiDelegate()
         app.delegate = delegate
         app.setActivationPolicy(CommandLine.arguments.contains("--mcp-app") ? .accessory : .regular)
@@ -17,7 +18,7 @@ enum MozhiApp {
         app.appearance = NSAppearance(named: night ? .darkAqua : .aqua)
         delegate.installMenus()
         app.run()
-        withExtendedLifetime(delegate) {}
+        withExtendedLifetime((delegate, documents)) {}
     }
 }
 
@@ -46,7 +47,31 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if sender.activationPolicy() == .accessory { sender.setActivationPolicy(.regular) }
+        if !flag, !sender.windows.contains(where: { $0.isMiniaturized }) {
+            showRecentDocuments()
+            return false
+        }
         return true
+    }
+
+    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        guard applicationShouldOpenUntitledFile(sender) else { return false }
+        showRecentDocuments()
+        return true
+    }
+
+    @objc func showRecentDocuments() {
+        let editors = NSApp.orderedWindows.lazy.filter { $0.isVisible || $0.isMiniaturized }
+        if let editor = currentEditor ?? editors.compactMap({ $0.windowController as? EditorController }).first {
+            if editor.window?.isMiniaturized == true { editor.window?.deminiaturize(nil) }
+            editor.showRecentDocuments()
+            editor.showWindow(nil)
+            return
+        }
+        do {
+            let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(true)
+            (document.windowControllers.first as? EditorController)?.showRecentDocuments()
+        } catch { NSApp.presentError(error) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -81,6 +106,7 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
         let file = addMenu("文件", to: bar)
         add("新建", #selector(NSDocumentController.newDocument(_:)), key: "n", to: file, target: NSDocumentController.shared)
         add("打开…", #selector(NSDocumentController.openDocument(_:)), key: "o", to: file, target: NSDocumentController.shared)
+        add("最近打开", #selector(showRecentDocuments), key: "o", modifiers: [.command, .shift], to: file, target: self)
         add("关闭", #selector(NSWindow.performClose(_:)), key: "w", to: file)
         file.addItem(.separator())
         command("保存", #selector(EditorController.saveFile), key: "s", to: file)
@@ -213,11 +239,19 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
     }
 
     @objc private func dispatch(_ sender: NSMenuItem) {
-        if let name = sender.representedObject as? String { _ = currentEditor?.perform(NSSelectorFromString(name)) }
+        guard let name = sender.representedObject as? String else { return }
+        _ = currentEditor?.perform(NSSelectorFromString(name))
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(dispatch(_:)) { return currentEditor != nil }
+        if menuItem.action == #selector(dispatch(_:)) {
+            if menuItem.representedObject as? String == NSStringFromSelector(#selector(EditorController.findTopic)) {
+                let inRecents = currentEditor?.surface.showsRecents == true
+                menuItem.title = inRecents ? "查找导图" : "查找主题"
+                return currentEditor != nil
+            }
+            return currentEditor != nil
+        }
         if menuItem.action == #selector(undo(_:)) { return activeUndoManager()?.canUndo == true }
         if menuItem.action == #selector(redo(_:)) { return activeUndoManager()?.canRedo == true }
         return true

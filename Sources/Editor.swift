@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import UniformTypeIdentifiers
 
 @objc(MindDocument)
@@ -44,6 +43,16 @@ final class MindDocument: NSDocument {
 
     override func data(ofType typeName: String) throws -> Data {
         try container.encode(workbook)
+    }
+
+    override func save(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType,
+                       completionHandler: @escaping (Error?) -> Void) {
+        super.save(to: url, ofType: typeName, for: saveOperation) { error in
+            if error == nil, saveOperation == .saveOperation || saveOperation == .saveAsOperation {
+                RecentDocuments.record(url)
+            }
+            completionHandler(error)
+        }
     }
 
     func exportCopy(to url: URL, completion: @escaping (Error?) -> Void) {
@@ -116,6 +125,7 @@ final class MindDocument: NSDocument {
         autosavedContentsFileURL = nil
         updateChangeCount(.changeCleared)
         NSDocumentController.shared.noteNewRecentDocumentURL(destination)
+        RecentDocuments.record(destination)
     }
 
     private static func fileNameConflict() -> CocoaError {
@@ -148,12 +158,20 @@ final class MindDocument: NSDocument {
                 result = error
             }
         }
-        if let movedURL { fileURL = movedURL }
+        if let movedURL {
+            fileURL = movedURL
+            NSDocumentController.shared.noteNewRecentDocumentURL(movedURL)
+            RecentDocuments.record(movedURL, replacing: original)
+        }
         return coordinationError ?? result
     }
 
     override func makeWindowControllers() {
-        let editor = EditorController(model: self)
+        _ = attachEditor()
+    }
+
+    func attachEditor(reusing window: NSWindow? = nil) -> EditorController {
+        let editor = EditorController(model: self, reusing: window)
         addWindowController(editor)
         if let location = mcpLocation,
            let index = workbook.sheets.firstIndex(where: { $0.id == location.sheetID }),
@@ -161,6 +179,7 @@ final class MindDocument: NSDocument {
             editor.focusMCPTopic(location.topicID, sheetID: location.sheetID)
         }
         mcpLocation = nil
+        return editor
     }
 
     override func showWindows() {
@@ -213,15 +232,8 @@ final class MindDocument: NSDocument {
     func image(for path: String) -> NSImage? {
         if let image = images.object(forKey: path as NSString) { return image }
         if missingImages.contains(path) { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 512,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
         guard let data = workbook.embeddedAssets[path]?.data ?? container.imageData(at: path),
-              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+              let thumbnail = topicImageThumbnail(data, maxPixels: 512) else {
             if missingImages.count < 10_000 { missingImages.insert(path) }
             return nil
         }
@@ -295,6 +307,9 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     private let layoutPicker = NSPopover()
     private var syncingOutline = false
     private var renamingFile = false
+    private var pendingAssetImports = 0
+    private var openingRecent: UUID?
+    private var recentAfterNaming: URL?
     private var outlineDraft: (id: String, field: NSTextField, original: String)?
     private var tabDraftID: String?
     private var topicInfoTarget: (topic: String, sheet: String)?
@@ -307,23 +322,25 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             || !surface.documentNameField.isHidden || renamingFile || window?.attachedSheet != nil
     }
 
-    init(model: MindDocument) {
+    init(model: MindDocument, reusing existingWindow: NSWindow? = nil) {
         self.model = model
         let frame = CGRect(x: 0, y: 0, width: 1120, height: 700)
-        let window = EditorWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        let window = existingWindow ?? EditorWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
-        window.contentMinSize = CGSize(width: 810, height: 480)
-        window.title = "未命名"
-        window.backgroundColor = MapColors.chrome
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
-        window.tabbingMode = .disallowed
-        window.isReleasedWhenClosed = false
-        window.acceptsMouseMovedEvents = true
+        if existingWindow == nil {
+            window.contentMinSize = CGSize(width: 810, height: 480)
+            window.title = "未命名"
+            window.backgroundColor = MapColors.chrome
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.tabbingMode = .disallowed
+            window.isReleasedWhenClosed = false
+            window.acceptsMouseMovedEvents = true
+        }
         super.init(window: window)
         window.contentView = surface
-        window.center()
+        if existingWindow == nil { window.center() }
         surface.canvas.delegate = self
         wireControls()
         refresh(reset: true)
@@ -334,11 +351,13 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
 
     override func synchronizeWindowTitleWithDocumentName() {
         super.synchronizeWindowTitleWithDocumentName()
+        surface.recentSidebar?.setCurrent(model?.fileURL)
         surface.setDocumentName(model?.fileURL?.deletingPathExtension().lastPathComponent ?? window?.title ?? "未命名")
     }
 
     private func wireControls() {
         let buttons: [(NSControl, Selector)] = [
+            (surface.outlineTab, #selector(showOutlineSidebar)), (surface.recentFiles, #selector(showRecentDocuments)),
             (surface.documentName, #selector(renameFile)),
             (surface.newFile, #selector(newFile)), (surface.openFile, #selector(openFile)),
             (surface.child, #selector(addChild)),
@@ -758,7 +777,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
 
     func canvasPreviewTitle(_ id: String, text: String, in scene: MapScene) -> MapScene? {
         guard let model, model.workbook.sheets.indices.contains(sheetIndex) else { return nil }
-        return scene.resizingTitle(of: id, to: String(text.prefix(8_000)), in: model.workbook.sheets[sheetIndex],
+        return scene.resizingTitle(of: id, to: text, in: model.workbook.sheets[sheetIndex],
                                    expanded: expanded, image: model.image(for:))
     }
 
@@ -781,11 +800,10 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
 
     func canvasRename(_ id: String, to text: String) {
-        let edit = String(text.prefix(8_000))
         let index = sheetIndex
         model?.change("编辑主题") { workbook in
-            guard workbook.topic(id, in: index)?.title != edit else { return false }
-            workbook.edit(id, in: index) { $0["title"] = edit }
+            guard workbook.topic(id, in: index)?.title != text else { return false }
+            workbook.edit(id, in: index) { $0["title"] = text }
             return true
         }
     }
@@ -927,12 +945,15 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
 
     private func queueAssets(sheet: String, parent: String?, at point: CGPoint?, load: @escaping () throws -> [ImportedAsset]) {
+        pendingAssetImports += 1
         selectionTip = "正在插入…"
         updateStatus()
         Self.assetLoading.async { [weak self] in
             let result = Result(catching: load)
             RunLoop.main.perform { [weak self] in
-                guard let self, self.window?.isVisible == true else { return }
+                guard let self else { return }
+                self.pendingAssetImports -= 1
+                guard self.window?.isVisible == true else { return }
                 switch result {
                 case .success(let assets): self.applyAssets(assets, sheet: sheet, parent: parent, at: point)
                 case .failure(let error): self.reportError(error)
@@ -1409,7 +1430,11 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         if focusCanvas { window?.makeFirstResponder(surface.editingSurface) }
         selectionTip = nil
         updateStatus()
-        guard accept, !name.isEmpty, let model else { return }
+        guard accept, !name.isEmpty, let model else {
+            if recentAfterNaming != nil { surface.recentSidebar?.showMessage() }
+            recentAfterNaming = nil
+            return
+        }
         renamingFile = true
         model.renameFile(to: name) { [weak self] error in
             guard let self else { return }
@@ -1417,7 +1442,10 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             synchronizeWindowTitleWithDocumentName()
             if let error {
                 selectionTip = error.localizedDescription
-                if focusCanvas, window?.isKeyWindow == true { surface.showDocumentNameField(name) }
+                if focusCanvas || recentAfterNaming != nil, window?.isKeyWindow == true { surface.showDocumentNameField(name) }
+            } else if let url = recentAfterNaming {
+                recentAfterNaming = nil
+                openRecent(url)
             }
             updateStatus()
         }
@@ -1433,8 +1461,123 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     @objc func fit() { surface.canvas.fit(animated: true) }
     @objc func zoomIn() { surface.canvas.zoomBy(1.17, animated: true) }
     @objc func zoomOut() { surface.canvas.zoomBy(1 / 1.17, animated: true) }
+    @objc func showRecentDocuments() {
+        if surface.recentSidebar == nil { surface.recentSidebar = RecentSidebar() }
+        let recent = surface.recentSidebar
+        recent?.onOpen = { [weak self] in self?.openRecent($0) }
+        recent?.setCurrent(model?.fileURL)
+        if !surface.isOutlineMode { finishOutlineTitle(accept: true, focusOutline: false) }
+        surface.recentSelected = true
+        surface.outlineVisible = true
+        surface.toggleOutline.activate(true)
+        surface.layoutSubtreeIfNeeded()
+    }
+
+    @objc func showOutlineSidebar() {
+        cancelRecentNavigation()
+        surface.recentSelected = false
+        surface.layoutSubtreeIfNeeded()
+        window?.makeFirstResponder(surface.editingSurface)
+    }
+
+    private func cancelRecentNavigation() {
+        openingRecent = nil
+        recentAfterNaming = nil
+        surface.recentSidebar?.showMessage()
+    }
+
+    private func openRecent(_ url: URL) {
+        guard let source = model, let window, window.attachedSheet == nil,
+              surface.showsRecents, openingRecent == nil else { return }
+        let documents = NSDocumentController.shared
+        if documents.document(for: url) === source {
+            cancelRecentNavigation()
+            window.makeFirstResponder(surface.editingSurface)
+            return
+        }
+        if let other = documents.document(for: url)?.windowControllers.first(where: { $0.window?.isVisible == true || $0.window?.isMiniaturized == true }) {
+            if other.window?.isMiniaturized == true { other.window?.deminiaturize(nil) }
+            other.showWindow(nil)
+            RecentDocuments.record(url)
+            return
+        }
+        commitPending()
+        guard !renamingFile, pendingAssetImports == 0 else {
+            surface.recentSidebar?.showMessage("当前操作完成后，点选导图即可切换。")
+            return
+        }
+        if source.fileURL == nil, source.isDocumentEdited {
+            renameFile()
+            recentAfterNaming = url
+            surface.recentSidebar?.showMessage("先为当前导图命名，回车保存后即会切换。")
+            return
+        }
+
+        let token = UUID()
+        openingRecent = token
+        surface.recentSidebar?.showMessage()
+        func canContinue() -> Bool {
+            guard openingRecent == token else { return false }
+            guard self.document as? MindDocument === source, self.window?.isVisible == true else {
+                openingRecent = nil
+                return false
+            }
+            return true
+        }
+        func openTarget(_ saveError: Error?) {
+            guard canContinue() else { return }
+            if let saveError {
+                openingRecent = nil
+                surface.recentSidebar?.showMessage("当前导图保存失败。\(saveError.localizedDescription)")
+                return
+            }
+            documents.openDocument(withContentsOf: url, display: false) { [self] result, wasOpen, error in
+                let target = result as? MindDocument
+                guard canContinue() else {
+                    if !wasOpen, let target, target.windowControllers.isEmpty, !target.isDocumentEdited { target.close() }
+                    return
+                }
+                openingRecent = nil
+                guard let target, error == nil else {
+                    surface.recentSidebar?.showMessage("无法打开导图。\(error?.localizedDescription ?? "")")
+                    return
+                }
+                if let other = target.windowControllers.first {
+                    other.showWindow(nil)
+                    return
+                }
+                // An edit may have started while the file was being saved or read.
+                guard !source.hasUnautosavedChanges, !hasPendingManualEdit, pendingAssetImports == 0 else {
+                    if !wasOpen { target.close() }
+                    surface.recentSidebar?.showMessage("当前导图有新的编辑，完成后再点选文件即可。")
+                    return
+                }
+                let recent = surface.recentSidebar
+                let outlineMode = surface.isOutlineMode
+                surface.recentSidebar = nil
+                source.removeWindowController(self)
+                self.window = nil
+                let next = target.attachEditor(reusing: window)
+                next.surface.isOutlineMode = outlineMode
+                next.surface.recentSidebar = recent
+                next.showRecentDocuments()
+                window.makeFirstResponder(next.surface.editingSurface)
+                if source.windowControllers.isEmpty { source.close() }
+            }
+        }
+        if source.fileURL != nil, source.hasUnautosavedChanges {
+            source.autosave(withImplicitCancellability: false) { error in
+                RunLoop.main.perform { openTarget(error) }
+            }
+        } else { openTarget(nil) }
+    }
+
     @objc func toggleOutline() {
         surface.outlineVisible.toggle()
+        if !surface.outlineVisible {
+            cancelRecentNavigation()
+            window?.makeFirstResponder(surface.editingSurface)
+        }
         surface.toggleOutline.activate(surface.outlineVisible)
         surface.layoutSubtreeIfNeeded()
     }
@@ -1458,6 +1601,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         NSApp.appearance = NSAppearance(named: night ? .darkAqua : .aqua)
     }
     @objc func findTopic() {
+        if surface.showsRecents { surface.recentSidebar?.focusSearch(); return }
         if !surface.isOutlineMode && !surface.outlineVisible { toggleOutline() }
         window?.makeFirstResponder(surface.search)
         surface.search.selectText(nil)

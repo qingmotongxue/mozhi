@@ -11,6 +11,26 @@ enum EditorVerification {
 
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--recent-files") {
+                try verifyRecentFiles(at: folder)
+                try verifyRecentSidebar(at: folder)
+                print("PASS: Single-window recent sidebar, draft naming, switching and persistence")
+                print("PASS: Native open, save as, rename, moved bookmarks and recovery of older local files")
+                exit(EXIT_SUCCESS)
+            }
+            if CommandLine.arguments.contains("--live-titles") {
+                let document = MindDocument()
+                document.useExample()
+                document.makeWindowControllers()
+                guard let editor = document.windowControllers.first as? EditorController, let window = editor.window else {
+                    throw Failure("Could not open the title editing fixture")
+                }
+                editor.surface.layoutSubtreeIfNeeded()
+                try verifySingleLineComposition(editor, topicID: document.workbook.sheets[0].root.id, in: window)
+                try verifyLiveTopicSizing(editor, document: document, in: window)
+                print("PASS: On-screen IME composition, wrapping, and complete topic titles")
+                exit(EXIT_SUCCESS)
+            }
             if CommandLine.arguments.contains("--boundary-spacing") {
                 try verifyBoundarySpacing(at: folder)
                 try verifyTimeline(at: folder)
@@ -27,6 +47,8 @@ enum EditorVerification {
             try verifyContainers(at: folder)
             try verifyTimeline(at: folder)
             try verifyBoundarySpacing(at: folder)
+            try verifyRecentFiles(at: folder)
+            try verifyRecentSidebar(at: folder)
             try verifyInlineFileNaming()
             try verifyRootFolding(at: folder)
             try verifyInsertedAssets(at: folder)
@@ -43,6 +65,149 @@ enum EditorVerification {
 
     private static func expect(_ condition: Bool, _ message: String) throws {
         if !condition { throw Failure(message) }
+    }
+
+    private static func verifyRecentFiles(at folder: URL) throws {
+        let manager = FileManager.default
+        let fixtureID = mapID()
+        let external = folder.standardizedFileURL.appendingPathComponent("项目资料-" + fixtureID, isDirectory: true)
+        let archive = external.appendingPathComponent("归档", isDirectory: true)
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let library = try MindDocument.localLibrary().standardizedFileURL
+        let legacy = library.appendingPathComponent("课程备课-" + fixtureID + ".xmind")
+        defer {
+            try? manager.removeItem(at: legacy)
+            try? manager.removeItem(at: external)
+        }
+        var course = newTopic("课程备课")
+        course["structureClass"] = MapLayout.right.rawValue
+        course.setChildren(["学员提问", "案例讨论", "练习与复盘"].map(newTopic))
+        let syllabus = Workbook(sheets: [newSheet("课程大纲", root: course)])
+        try XMindFile().encode(syllabus).write(to: legacy, options: .withoutOverwriting)
+        let controller = NSDocumentController.shared
+        guard controller is RecentDocumentController,
+              let doc = try controller.openUntitledDocumentAndDisplay(false) as? MindDocument else {
+            throw Failure("The shared document controller handles the native open paths")
+        }
+        doc.useExample()
+        let first = external.appendingPathComponent("新品上市计划.xmind")
+        let savedAs = external.appendingPathComponent("时间轴初稿.xmind")
+        let renamed = external.appendingPathComponent("上新排期.xmind")
+        let moved = archive.appendingPathComponent("上新排期.xmind")
+        let copy = external.appendingPathComponent("导出副本.xmind")
+        try doc.writeNewFile(at: first)
+        doc.change("整理上新排期") { workbook in
+            var timeline = newTopic("上新排期")
+            timeline["structureClass"] = MapLayout.timeline.rawValue
+            timeline.setChildren(["选品", "预热", "上新", "复盘"].map(newTopic))
+            workbook = Workbook(sheets: [newSheet("里程碑", root: timeline)])
+            return true
+        }
+        func wait(_ perform: (@escaping (Error?) -> Void) -> Void) throws {
+            var finished = false, failure: Error?
+            perform { failure = $0; finished = true }
+            let deadline = Date().addingTimeInterval(6)
+            while !finished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
+            if let failure { throw failure }
+            try expect(finished, "Native document operation completed")
+        }
+        try wait { doc.save(to: savedAs, ofType: type, for: .saveAsOperation, completionHandler: $0) }
+        try wait { doc.renameFile(to: "上新排期", completion: $0) }
+        try wait { doc.exportCopy(to: copy, completion: $0) }
+        doc.close()
+        func files() -> [RecentFile] {
+            RecentDocuments.files(systemRecent: [first, legacy, savedAs], library: library)
+        }
+        let before = files().map(\.url)
+        try expect(before.first == renamed && before.contains(first) && !before.contains(savedAs) && !before.contains(copy),
+                   "Save As keeps the original, renaming replaces the old path, and exports do not displace recents")
+        try manager.moveItem(at: renamed, to: moved)
+        try wait { complete in
+            controller.openDocument(withContentsOf: first, display: false) { document, _, error in
+                document?.close()
+                complete(error)
+            }
+        }
+        let recent = files()
+        try expect(recent.first?.url == first && recent.filter { $0.url == first }.count == 1 &&
+                   recent.filter { $0.url == legacy }.count == 1, "Recent opens sort first and legacy library entries are deduplicated")
+        try expect(recent.contains { $0.url == moved && $0.matches("归档") && $0.matches("排期") } &&
+                   !recent.contains { $0.url == renamed }, "A moved map can be found by its new location or name")
+    }
+
+    private static func verifyRecentSidebar(at folder: URL) throws {
+        let controller = NSDocumentController.shared
+        let library = try MindDocument.localLibrary()
+        let id = mapID()
+        let first = folder.appendingPathComponent(id + "-上新.xmind")
+        let second = folder.appendingPathComponent(id + "-复盘.xmind")
+        let draftName = "侧栏草稿-" + id
+        let savedDraft = library.appendingPathComponent(draftName + ".xmind")
+        defer { [first, second, savedDraft].forEach { try? FileManager.default.removeItem(at: $0) } }
+        for url in [first, second] {
+            let book = Workbook(sheets: [newSheet("画布", root: newTopic(url.lastPathComponent))])
+            try XMindFile().encode(book).write(to: url, options: .withoutOverwriting)
+            RecentDocuments.record(url)
+        }
+        guard let doc = try controller.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let initial = doc.windowControllers.first as? EditorController, let window = initial.window else {
+            throw Failure("Missing editor for recent navigation")
+        }
+        defer { (window.windowController?.document as? MindDocument)?.close() }
+        let frame = window.frame, number = window.windowNumber
+        let visibleCount = NSApp.windows.filter { $0.isVisible && $0.windowController is EditorController }.count
+        initial.toggleOutline()
+        initial.showRecentDocuments()
+        guard let panel = initial.surface.recentSidebar else { throw Failure("Missing recent sidebar") }
+        try expect(panel.isDescendant(of: initial.surface.sidebar) && panel.window === window &&
+                   panel.frame.width < 230 && !initial.surface.canvas.isHidden, "Recents share the editor sidebar and canvas")
+        func waitForFile(_ url: URL) throws -> EditorController {
+            let deadline = Date().addingTimeInterval(6)
+            while Date() < deadline {
+                if let editor = window.windowController as? EditorController,
+                   (editor.document as? MindDocument)?.fileURL?.standardizedFileURL == url.standardizedFileURL {
+                    try expect(window.isVisible && window.windowNumber == number && window.frame == frame &&
+                        NSApp.windows.filter { $0.isVisible && $0.windowController is EditorController }.count == visibleCount,
+                        "Opening a card keeps the same native window, frame and window count")
+                    return editor
+                }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            }
+            throw Failure("Recent navigation did not open " + url.lastPathComponent)
+        }
+        initial.addChild()
+        panel.onOpen?(first)
+        guard let input = initial.surface.documentNameField.currentEditor() as? NSTextView else {
+            throw Failure("An unsaved draft must be named in place before switching")
+        }
+        _ = initial.control(initial.surface.documentNameField, textView: input, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        try expect(initial.document as? MindDocument === doc && doc.fileURL == nil && doc.isDocumentEdited && window.attachedSheet == nil,
+                   "Escape keeps the draft and cancels the switch without a dialog")
+        panel.onOpen?(first)
+        guard let naming = initial.surface.documentNameField.currentEditor() as? NSTextView else { throw Failure("Missing draft name") }
+        naming.string = draftName
+        _ = initial.control(initial.surface.documentNameField, textView: naming, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        let a = try waitForFile(first)
+        let saved = MindDocument()
+        try saved.read(from: savedDraft, ofType: type)
+        try expect(saved.workbook.sheets[0].root.children().count == 1 && a.surface.recentSidebar === panel,
+                   "Naming preserves the draft's contents and the recent list")
+        panel.onOpen?(first)
+        try expect(window.windowController === a, "The current document's card reuses its editor")
+        a.renameTopic()
+        guard let typing = window.firstResponder as? NSTextView else { throw Failure("Missing pending topic editor") }
+        typing.string = "侧栏切换前正在输入的内容"
+        panel.onOpen?(second)
+        let b = try waitForFile(second)
+        try saved.read(from: first, ofType: type)
+        try expect(saved.workbook.sheets[0].root.title == "侧栏切换前正在输入的内容" &&
+                   (b.document as? MindDocument)?.history.canUndo == false, "Switching saves inline text and isolates document undo")
+        b.surface.outlineTab.performClick(nil)
+        try expect(!b.surface.showsRecents && !b.surface.search.isHidden && panel.isHidden, "Outline replaces recents in the same sidebar")
+        b.toggleOutlineView()
+        b.surface.recentFiles.performClick(nil)
+        try expect(b.surface.showsRecents && b.surface.isOutlineMode && !b.surface.outline.isHiddenOrHasHiddenAncestor,
+                   "The recent sidebar also works alongside the full outline")
     }
 
     private static func verifyBoundarySpacing(at folder: URL) throws {
@@ -1179,7 +1344,11 @@ enum EditorVerification {
     }
 
     private static func inlineField(in editor: EditorController) -> NSTextField? {
-        editor.surface.canvas.subviews.compactMap { $0 as? NSTextField }.first
+        func find(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField { return field }
+            return view.subviews.lazy.compactMap { find(in: $0) }.first
+        }
+        return find(in: editor.surface.canvas)
     }
 
     private static func verifyInlineSheetName(_ editor: EditorController, document: MindDocument, in window: NSWindow) throws {
@@ -1215,18 +1384,37 @@ enum EditorVerification {
         guard let field = inlineField(in: editor), let input = field.currentEditor() as? NSTextView else {
             throw Failure("The root did not receive an inline field editor")
         }
-        let initialWidth = field.frame.width
+        let initialWidth = field.convert(field.bounds, to: canvas).width
+        let marked = "womenzhengzaiceshi"
+        let unspecified = NSRange(location: NSNotFound, length: 0)
+        input.setMarkedText("wo", selectedRange: NSRange(location: 2, length: 0), replacementRange: input.selectedRange())
+        input.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0),
+                            replacementRange: unspecified)
+        try expect(input.hasMarkedText() && input.string == marked && window.firstResponder === input &&
+                   field.convert(field.bounds, to: canvas).width > initialWidth &&
+                   canvas.scene?.byID[childID]?.rect != child.rect && document.workbook.sheets[0].root.title == root.title,
+                   "A Pinyin composition resizes the root and branch before a candidate is accepted")
         let title = "青墨同学的一次答疑现场"
-        input.insertText(title, replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        input.insertText(title, replacementRange: input.markedRange())
         guard let wide = canvas.scene?.byID[root.id], let moved = canvas.scene?.byID[childID] else {
             throw Failure("The draft removed the root or branch")
         }
-        try expect(wide.rect.width > original.rect.width && moved.rect != child.rect && field.frame.width > initialWidth,
+        try expect(!input.hasMarkedText() && wide.rect.width > original.rect.width && moved.rect != child.rect &&
+                   field.convert(field.bounds, to: canvas).width > initialWidth,
                    "Typing grows the root, editor, and connected layout before confirmation")
         try expect(document.workbook.sheets[0].root.title == root.title && window.firstResponder === input,
                    "Live layout preserves the draft and native field editor")
+        let lineBreak = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                         charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        input.keyDown(with: lineBreak)
+        input.insertText("第二段", replacementRange: input.selectedRange())
+        try expect(canvas.isEditing && input.string == title + "\n第二段" &&
+                   (canvas.scene?.byID[root.id]?.titleHeight ?? 0) > wide.titleHeight,
+                   "Shift-Return inserts a paragraph and expands the topic before confirmation")
         input.insertText("短标题", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
-        try expect(field.frame.width < wide.titleRect.width * canvas.zoom + 4 && canvas.scene?.byID[root.id]?.rect == original.rect,
+        try expect(field.convert(field.bounds, to: canvas).width < wide.titleRect.width * canvas.zoom &&
+                   canvas.scene?.byID[root.id]?.rect == original.rect,
                    "Replacing a draft with shorter text contracts the topic immediately")
         _ = canvas.control(field, textView: input, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
         try expect(canvas.scene?.byID[root.id]?.rect == original.rect && document.workbook.sheets[0].root.title == root.title,
@@ -1244,6 +1432,175 @@ enum EditorVerification {
         document.history.undo()
         try expect(document.workbook.sheets[0].root.title == root.title, "Undo reverts the title in one step")
         RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        try verifyVisibleInputLines(editor, topicID: root.id, in: window)
+        try verifyWrappedTopicTitles(editor, document: document)
+    }
+
+    private static func verifySingleLineComposition(_ editor: EditorController, topicID: String, in window: NSWindow) throws {
+        let canvas = editor.surface.canvas
+        let wasVisible = window.isVisible
+        if !wasVisible { window.orderBack(nil) }
+        defer { if !wasVisible { window.orderOut(nil) } }
+        canvas.zoomBy(1.1 / canvas.zoom)
+        canvas.beginEditing(topicID)
+        defer { canvas.finishEditing(cancel: true) }
+        guard let field = inlineField(in: editor), let input = field.currentEditor() as? NSTextView else {
+            throw Failure("Missing single-line topic editor")
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("mozhi-ime-\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        func paintedRowsOfFirstCharacter() throws -> Int {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            // cacheDisplay redraws missing glyphs. Read the window as it was actually presented.
+            let capture = Process()
+            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), file.path]
+            try capture.run()
+            capture.waitUntilExit()
+            guard capture.terminationStatus == 0,
+                  let image = NSBitmapImageRep(data: try Data(contentsOf: file))?.cgImage else {
+                throw Failure("Could not capture the topic editing window")
+            }
+            let glyph = input.firstRect(forCharacterRange: NSRange(location: 0, length: 1), actualRange: nil)
+            let scale = CGFloat(image.width) / window.frame.width
+            let box = CGRect(x: (glyph.minX - window.frame.minX) * scale, y: (window.frame.maxY - glyph.maxY) * scale,
+                             width: glyph.width * scale, height: glyph.height * scale).integral
+            guard !box.isEmpty, let crop = image.cropping(to: box) else { throw Failure("Missing first glyph on screen") }
+            let bitmap = NSBitmapImageRep(cgImage: crop)
+            return (0..<bitmap.pixelsHigh).filter { y in
+                (0..<bitmap.pixelsWide).contains { x in
+                    (bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.75
+                }
+            }.count
+        }
+
+        input.insertText("原生", replacementRange: input.selectedRange())
+        let full = try paintedRowsOfFirstCharacter()
+        try expect(full >= 14, "The reference character has visible strokes")
+        input.insertText("文字很多的", replacementRange: input.selectedRange())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let unspecified = NSRange(location: NSNotFound, length: 0)
+        for spelling in ["u", "ui'hz", "ui"] {
+            input.setMarkedText(spelling, selectedRange: NSRange(location: spelling.utf16.count, length: 0),
+                                replacementRange: unspecified)
+            let painted = try paintedRowsOfFirstCharacter()
+            try expect(input.hasMarkedText() && abs(painted - full) <= 2,
+                       "The first character keeps every stroke while composing \(spelling): \(painted)/\(full) rows")
+        }
+        input.insertText("时候", replacementRange: input.markedRange())
+        let committed = try paintedRowsOfFirstCharacter()
+        try expect(input.string == "原生文字很多的时候" && abs(committed - full) <= 2,
+                   "Accepting the IME candidate preserves the whole single-line title")
+    }
+
+    private static func verifyVisibleInputLines(_ editor: EditorController, topicID: String, in window: NSWindow) throws {
+        let canvas = editor.surface.canvas
+        canvas.zoomBy(1.1 / canvas.zoom)
+        canvas.beginEditing(topicID)
+        guard let field = inlineField(in: editor), let input = field.currentEditor() as? NSTextView else {
+            throw Failure("Missing active topic editor for visible-line check")
+        }
+        defer { canvas.finishEditing(cancel: true) }
+
+        func checkEnds() throws {
+            // Ask the native input client for screen rectangles. Accessing layoutManager here
+            // would switch a TextKit 2 editor into compatibility mode and mask clipping.
+            let visible = field.convert(field.visibleRect, to: nil)
+                .intersection(input.convert(input.visibleRect, to: nil))
+                .intersection(canvas.convert(canvas.bounds, to: nil))
+            let onScreen = window.convertToScreen(visible).insetBy(dx: -1, dy: -1)
+            let length = input.string.utf16.count
+            for offset in [0, length - 1] {
+                let glyph = input.firstRect(forCharacterRange: NSRange(location: offset, length: 1), actualRange: nil)
+                try expect(!glyph.isEmpty && onScreen.contains(glyph),
+                           "Clipped character \(offset) of \(length) while editing: glyph \(glyph), available \(onScreen)")
+            }
+        }
+
+        let phrase = "输入文字非常长的时候会怎么样呢"
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString(phrase, forType: .string)
+        for step in 1...13 {
+            if step.isMultiple(of: 2) {
+                try expect(input.readSelection(from: board, type: .string), "Native paste into the topic")
+            } else {
+                for character in phrase {
+                    input.insertText(String(character), replacementRange: input.selectedRange())
+                    try checkEnds()
+                }
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            try checkEnds()
+        }
+        try expect(input.string == String(repeating: phrase, count: 13), "Keep every typed and pasted character")
+        input.setMarkedText("zhongwen", selectedRange: NSRange(location: 8, length: 0),
+                            replacementRange: input.selectedRange())
+        try expect(input.hasMarkedText(), "Keep the active IME composition")
+        try checkEnds()
+        input.insertText("中文", replacementRange: input.markedRange())
+        try checkEnds()
+        input.insertText("短标题", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        try checkEnds()
+    }
+
+    private static func verifyWrappedTopicTitles(_ editor: EditorController, document: MindDocument) throws {
+        let canvas = editor.surface.canvas
+        let root = document.workbook.sheets[0].root
+        guard let branch = root.children().first, let leaf = branch.children().first else {
+            throw Failure("Missing branch or leaf for multiline editing")
+        }
+        let chinese = String(repeating: "如果文字写得很长，主题应该跟着折行。", count: 4)
+        let mixed = "上新计划\n" + String(repeating: "NewProduct👨‍👩‍👧‍👦", count: 40) + "\n最后一行"
+        let pasted = String(repeating: "完整保存长段落。", count: 1020) + "末尾验收"
+        for (topic, text, zoom) in [(root, chinese, 1.0), (branch, mixed, 1.75), (leaf, pasted, 0.55)] {
+            canvas.zoomBy(zoom / canvas.zoom)
+            canvas.beginEditing(topic.id)
+            guard let field = inlineField(in: editor), let input = field.currentEditor() as? NSTextView else {
+                throw Failure("Could not edit a multiline topic")
+            }
+            input.insertText(text, replacementRange: input.selectedRange())
+            guard let draft = canvas.scene?.byID[topic.id], let container = input.textContainer,
+                  let manager = input.layoutManager else { throw Failure("Missing multiline preview") }
+            manager.ensureLayout(for: container)
+            let glyphs = manager.glyphRange(for: container)
+            let lastGlyph = manager.glyphIndexForCharacter(at: text.utf16.count - 1)
+            let finalLine = manager.lineFragmentUsedRect(forGlyphAt: lastGlyph, effectiveRange: nil)
+            try expect(draft.displayText.string == text && draft.titleHeight > 64 &&
+                       draft.rect.contains(draft.titleRect) && abs(container.size.width - draft.titleRect.width) < 0.01 &&
+                       NSLocationInRange(lastGlyph, glyphs) && finalLine.maxY <= field.bounds.height + 1 &&
+                       abs(finalLine.maxY - draft.titleHeight) <= finalLine.height + 1,
+                       "Every line including the last glyph fits while typing and pasting at depth \(draft.depth): " +
+                       "native \(finalLine.maxY), field \(field.bounds), title \(draft.titleRect)")
+            if field.convert(field.bounds, to: canvas).height > canvas.bounds.height {
+                let lastInCanvas = canvas.convert(finalLine.offsetBy(dx: input.textContainerOrigin.x,
+                                                                    dy: input.textContainerOrigin.y), from: input)
+                try expect(canvas.bounds.contains(CGPoint(x: lastInCanvas.midX, y: lastInCanvas.midY)),
+                           "The insertion point stays on screen at the end of a tall topic")
+                input.setSelectedRange(NSRange(location: 0, length: 0))
+                let firstLine = manager.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: nil)
+                let beginning = input.convert(CGPoint(x: firstLine.midX + input.textContainerOrigin.x,
+                                                      y: firstLine.midY + input.textContainerOrigin.y), to: canvas)
+                try expect(canvas.bounds.contains(beginning), "Moving the caret to the first line scrolls the tall topic back")
+            }
+            _ = canvas.control(field, textView: input, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+            try expect(document.workbook.topic(topic.id, in: 0)?.title == text &&
+                       canvas.documentScene?.byID[topic.id]?.rect == draft.rect &&
+                       canvas.documentScene?.byID[topic.id]?.displayText.string == text,
+                       "Committing a wrapped title keeps the draft layout and complete text")
+            var reopened = Workbook()
+            _ = try XMindFile(data: document.data(ofType: type), workbook: &reopened)
+            try expect(reopened.topic(topic.id, in: 0)?.title == text, "All title characters survive an XMind round trip")
+            if topic.id == branch.id {
+                let pdf = try canvas.export("pdf")
+                let drawn = PDFDocument(data: pdf)?.string?.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace } ?? ""
+                try expect(drawn.contains("最后一行"), "The native renderer draws the last line of the wrapped title")
+            }
+            document.history.undo()
+            try expect(document.workbook.topic(topic.id, in: 0)?.title == topic.title, "One undo restores a long edit")
+        }
+        canvas.fit()
     }
 
     private static func verifyRightPan(_ editor: EditorController, in window: NSWindow) throws {
@@ -1253,11 +1610,12 @@ enum EditorVerification {
         guard let rootID = canvas.scene?.rootID else { throw Failure("The pan fixture is empty") }
         canvas.beginEditing(rootID)
         guard let field = inlineField(in: editor) else { throw Failure("Cannot locate the canvas position marker") }
-        let original = field.frame.origin
+        let original = field.convert(field.bounds, to: canvas).origin
         let start = CGPoint(x: 30, y: 55), end = CGPoint(x: 90, y: 111)
         window.sendEvent(mouse(.rightMouseDown, at: start, in: canvas))
         window.sendEvent(mouse(.rightMouseDragged, at: end, in: canvas))
-        try expect(abs(field.frame.minX - original.x - 60) < 1 && abs(field.frame.minY - original.y - 56) < 1,
+        let moved = field.convert(field.bounds, to: canvas)
+        try expect(abs(moved.minX - original.x - 60) < 1 && abs(moved.minY - original.y - 56) < 1,
                    "Right mouse drag pans the canvas while the button is held")
         window.sendEvent(mouse(.rightMouseUp, at: end, in: canvas))
         try expect(editor.activeTopicIDs == selected && inlineField(in: editor) === field,

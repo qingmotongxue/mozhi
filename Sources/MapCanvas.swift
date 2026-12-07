@@ -39,6 +39,40 @@ protocol MapCanvasDelegate: AnyObject {
     func canvasMenu(for annotation: CanvasAnnotation) -> NSMenu
 }
 
+private final class TopicFieldEditor: NSTextView {
+    var compositionChanged: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.shift, .option, .command, .control])
+        if (event.keyCode == 36 || event.keyCode == 76), (modifiers == .shift || modifiers == .option), !hasMarkedText() {
+            insertText("\n", replacementRange: selectedRange())
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        // AppKit does not send controlTextDidChange for provisional input.
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        compositionChanged?()
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        compositionChanged?()
+    }
+}
+
+private final class TopicTitleCell: NSTextFieldCell {
+    // Match WrappedTitle's NSLayoutManager so each line of the draft fits the measured topic.
+    let input = TopicFieldEditor(usingTextLayoutManager: false)
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? {
+        input.isFieldEditor = true
+        return input
+    }
+}
+
 final class MapCanvas: NSView, NSTextFieldDelegate {
     private struct Insertion: Hashable {
         let target: String
@@ -277,6 +311,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private var spacePanned = false
     private var didDrag = false
     private var field: NSTextField?
+    private let topicEditorHost = NSView(frame: .zero)
     private var editingTarget: EditTarget?
     private var editingLabel: EditingLabel?
     private var dismissingField = false
@@ -545,11 +580,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
 
     func reveal(_ id: String, center: Bool = false) {
         guard let rect = scene?.byID[id]?.rect else { return }
-        reveal(rect, center: center)
+        revealOnCanvas(viewport(rect), center: center)
     }
 
-    private func reveal(_ rect: CGRect, center: Bool = false, animated: Bool = true) {
-        let area = viewport(rect)
+    private func revealOnCanvas(_ area: CGRect, center: Bool = false, animated: Bool = true) {
         let inset = bounds.insetBy(dx: 38, dy: 40)
         guard center || !inset.contains(area) else { return }
         let x = center || area.width >= inset.width ? inset.midX - area.midX
@@ -565,17 +599,33 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         clearImageSelection()
         reveal(id)
         guard let node = scene?.byID[id] else { return }
-        let editor = titleField(node.topic.title, label: "主题名称")
-        let usesFullNode = zoom >= 0.72
-        editor.isBezeled = !usesFullNode
-        editor.isBordered = !usesFullNode
-        editor.drawsBackground = !usesFullNode
-        editor.cell?.wraps = usesFullNode
-        editor.font = NSFont.systemFont(ofSize: max(11, min(52, (node.depth == 0 ? 23 : (node.depth == 1 ? 15 : 13.5)) * zoom)),
-                                         weight: node.depth < 2 ? .semibold : .medium)
+        let editor = titleField(node.topic.title, label: "主题名称", cell: TopicTitleCell(textCell: node.topic.title))
+        editor.isBezeled = false
+        editor.isBordered = false
+        editor.backgroundColor = node.depth == 0 ? MapColors.root : MapColors.node
+        editor.cell?.usesSingleLineMode = false
+        editor.cell?.wraps = true
+        editor.lineBreakMode = .byWordWrapping
         editor.alignment = .center
-        editor.textColor = node.depth == 0 && usesFullNode ? .white : MapColors.ink
+        let style = node.displayText.attributes(at: 0, effectiveRange: nil)
+        editor.font = style[.font] as? NSFont
+        editor.textColor = style[.foregroundColor] as? NSColor
+        editor.attributedStringValue = NSAttributedString(string: node.topic.title, attributes: style)
+        // The control and the canvas lay out at the same point size. Only the host scales on zoom.
+        topicEditorHost.autoresizesSubviews = false
+        addSubview(topicEditorHost)
         showTitleField(editor, editing: .topic(id))
+        if let input = editor.currentEditor() as? TopicFieldEditor {
+            input.textContainer?.lineFragmentPadding = 0
+            input.textContainer?.widthTracksTextView = false
+            // AppKit can reset typing attributes when it first sizes the active field.
+            updateEditorFrame()
+            input.defaultParagraphStyle = style[.paragraphStyle] as? NSParagraphStyle
+            input.typingAttributes = style
+            input.compositionChanged = { [weak self] in self?.updateEditingLayout() }
+            NotificationCenter.default.addObserver(self, selector: #selector(topicSelectionMoved(_:)),
+                                                   name: NSTextView.didChangeSelectionNotification, object: input)
+        }
     }
 
     func beginEditingBoundary(_ annotation: CanvasAnnotation) {
@@ -612,8 +662,9 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         showTitleField(editor, editing: .annotation(annotation))
     }
 
-    private func titleField(_ title: String, label: String) -> NSTextField {
+    private func titleField(_ title: String, label: String, cell: NSTextFieldCell? = nil) -> NSTextField {
         let editor = NSTextField(string: title)
+        if let cell { editor.cell = cell }
         editor.focusRingType = .none
         editor.backgroundColor = MapColors.control
         editor.lineBreakMode = .byClipping
@@ -627,7 +678,8 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private func showTitleField(_ editor: NSTextField, editing target: EditTarget) {
         field = editor
         editingTarget = target
-        addSubview(editor)
+        if case .topic = target { topicEditorHost.addSubview(editor) }
+        else { addSubview(editor) }
         updateEditorFrame()
         revealEditingLabel()
         editor.selectText(nil)
@@ -638,15 +690,24 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         guard !dismissingField, let editor = field, let target = editingTarget else { return }
         dismissingField = true
         let text = (editor.currentEditor() as? NSTextView)?.string ?? editor.stringValue
+        if let input = (editor.cell as? TopicTitleCell)?.input {
+            input.compositionChanged = nil
+            NotificationCenter.default.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: input)
+        }
         editor.delegate = nil
         editor.removeFromSuperview()
+        topicEditorHost.removeFromSuperview()
         field = nil
         editingTarget = nil
         editingLabel = nil
         dismissingField = false
         needsDisplay = true
+        if cancel {
+            draftScene = nil
+            if case .topic(let id) = target, let rect = committedScene?.byID[id]?.rect { revealOnCanvas(viewport(rect), animated: false) }
+            return
+        }
         defer { draftScene = nil }
-        guard !cancel else { return }
         switch target {
         case .topic(let id): delegate?.canvasRename(id, to: text)
         case .annotation(.boundary(let id, let owner)):
@@ -688,16 +749,52 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func updateEditingLayout() {
-        if case .topic(let id) = editingTarget, let field, let scene,
-           let input = field.currentEditor() as? NSTextView,
-           let next = delegate?.canvasPreviewTitle(id, text: input.string, in: scene) {
+        guard !dismissingField, case .topic(let id) = editingTarget, let field, let scene,
+              let input = field.currentEditor() as? NSTextView else {
+            updateEditorFrame()
+            return
+        }
+        if let next = delegate?.canvasPreviewTitle(id, text: input.string, in: scene) {
             draftScene = next
             layoutMotion = nil
             layoutProgress = 1
             foldControl = nil
-            if let rect = next.byID[id]?.rect { reveal(rect, animated: false) }
         }
         updateEditorFrame()
+        guard let rect = self.scene?.byID[id]?.rect else { return }
+        let textArea = topicEditorHost.frame
+        if fitsViewport(textArea) {
+            let wholeTopic = viewport(rect).union(textArea)
+            revealOnCanvas(fitsViewport(wholeTopic) ? wholeTopic : textArea, animated: false)
+        } else {
+            revealInsertionPoint(in: input)
+        }
+    }
+
+    private func fitsViewport(_ area: CGRect) -> Bool {
+        area.height <= bounds.height && area.width <= bounds.width
+    }
+
+    @objc private func topicSelectionMoved(_ notice: Notification) {
+        guard !dismissingField, !fitsViewport(topicEditorHost.frame), let input = notice.object as? TopicFieldEditor,
+              input === field?.currentEditor() else { return }
+        revealInsertionPoint(in: input)
+    }
+
+    private func revealInsertionPoint(in input: NSTextView) {
+        guard let manager = input.layoutManager, let container = input.textContainer,
+              let length = input.textStorage?.length, input.selectedRange().location != NSNotFound else { return }
+        let offset = min(NSMaxRange(input.selectedRange()), length)
+        manager.ensureLayout(for: container)
+        let glyph: CGRect
+        if offset == length && manager.extraLineFragmentTextContainer === container {
+            glyph = manager.extraLineFragmentUsedRect
+        } else if length > 0 {
+            let index = manager.glyphIndexForCharacter(at: min(offset, length - 1))
+            glyph = manager.boundingRect(forGlyphRange: NSRange(location: index, length: 1), in: container)
+        } else { return }
+        let caret = convert(glyph.offsetBy(dx: input.textContainerOrigin.x, dy: input.textContainerOrigin.y), from: input)
+        revealOnCanvas(caret, animated: false)
     }
 
     private func updateEditorFrame() {
@@ -743,34 +840,46 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
 
     private func revealEditingLabel() {
         guard let frame = editingLabel?.frame, !bounds.insetBy(dx: 12, dy: 12).contains(frame) else { return }
-        reveal(CGRect(origin: world(frame.origin), size: CGSize(width: frame.width / zoom, height: frame.height / zoom)),
-               animated: false)
+        revealOnCanvas(frame, animated: false)
     }
 
     private func positionTopicEditor(_ field: NSTextField, on node: MapScene.Node) {
         let displayed = node.at(presentationRect(node))
-        let rect = viewport(displayed.rect)
-        let content = viewport(displayed.titleRect)
-        let lineHeight = (field.font?.ascender ?? 13) - (field.font?.descender ?? -3)
-        if !field.isBezeled {
-            let height = max(lineHeight, content.height) + 7
-            var frame = CGRect(x: content.minX - 2, y: content.midY - height / 2,
-                               width: max(24, content.width + 4), height: height)
-            let text = (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
-            if let font = field.font, let line = titleLine(text, font: font, color: field.textColor ?? MapColors.ink),
-               CTLineGetTypographicBounds(line, nil, nil, nil) <= content.width + 0.5 {
-                let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-                let baseline = field.firstBaselineOffsetFromTop
-                if ink.height > 0, ink.midY.isFinite, baseline > 0, baseline < height {
-                    frame.origin.y = content.midY + ink.midY - baseline
-                }
+        let title = displayed.titleRect
+        let content = viewport(title)
+        guard let font = node.displayText.attribute(.font, at: 0, effectiveRange: nil) as? NSFont else { return }
+        let scale = max(zoom, 11 / font.pointSize)
+        let size = CGSize(width: title.width, height: title.height + 6)
+        let local = CGRect(origin: .zero, size: size)
+        if field.frame != local { field.frame = local }
+        let text = field.currentEditor()?.string ?? field.stringValue
+        var top = content.midY - title.height * scale / 2
+        if node.wrappedTitle == nil,
+           let line = titleLine(text, font: font, color: field.textColor ?? MapColors.ink),
+           CTLineGetTypographicBounds(line, nil, nil, nil) <= title.width + 0.5 {
+            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            let baseline = field.firstBaselineOffsetFromTop
+            if ink.height > 0, ink.midY.isFinite, baseline > 0, baseline < size.height {
+                top = content.midY + (ink.midY - baseline) * scale
             }
-            if field.frame != frame { field.frame = frame }
-        } else {
-            let height = lineHeight + 7
-            let width = min(bounds.width - 20, max(rect.width + 8, 112))
-            let x = max(10, min(rect.midX - width / 2, bounds.width - width - 10))
-            field.frame = CGRect(x: x, y: rect.midY - height / 2, width: width, height: height)
+        }
+        let frame = CGRect(x: content.midX - size.width * scale / 2, y: top,
+                           width: size.width * scale, height: size.height * scale)
+        if field.drawsBackground != (scale > zoom) { field.drawsBackground = scale > zoom }
+        let changed = topicEditorHost.frame != frame
+        if changed { topicEditorHost.frame = frame }
+        if topicEditorHost.bounds.size != size { topicEditorHost.setBoundsSize(size) }
+        if let input = field.currentEditor() as? TopicFieldEditor {
+            // Keep line breaks independent of the native field's pixel rounding at fractional zoom.
+            if let container = input.textContainer, container.size.width != title.width {
+                container.size.width = title.width
+            }
+            if changed {
+                // Scrolling the marked text at the old width can leave only a strip of
+                // the line painted after the field grows. Redraw at the final geometry.
+                input.setNeedsDisplay(input.visibleRect.intersection(input.convert(bounds, from: self)))
+                input.inputContext?.invalidateCharacterCoordinates()
+            }
         }
     }
 
@@ -1113,6 +1222,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func drawTitle(_ node: MapScene.Node, in rect: CGRect) {
+        if let wrapped = node.wrappedTitle {
+            wrapped.draw(in: rect)
+            return
+        }
         let title = node.displayText
         if let font = title.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
            let line = titleLine(title.string, font: font, color: node.depth == 0 ? .white : MapColors.ink),
@@ -1133,7 +1246,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
                 return
             }
         }
-        title.draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine])
+        title.draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading])
     }
 
     private func foldFrame(_ control: FoldControl) -> CGRect {
