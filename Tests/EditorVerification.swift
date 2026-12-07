@@ -49,6 +49,7 @@ enum EditorVerification {
             try verifyBoundarySpacing(at: folder)
             try verifyRecentFiles(at: folder)
             try verifyRecentSidebar(at: folder)
+            try verifySheetTabs(at: folder)
             try verifyInlineFileNaming()
             try verifyRootFolding(at: folder)
             try verifyInsertedAssets(at: folder)
@@ -65,6 +66,18 @@ enum EditorVerification {
 
     private static func expect(_ condition: Bool, _ message: String) throws {
         if !condition { throw Failure(message) }
+    }
+
+    private static func expectRootAtActualSize(_ editor: EditorController) throws {
+        let canvas = editor.surface.canvas
+        guard let scene = canvas.scene, let root = scene.byID[scene.rootID] else {
+            throw Failure("Missing root in the opened sheet")
+        }
+        let frame = canvas.viewport(root.rect)
+        try expect(canvas.zoom == 1 && editor.surface.zoomLabel.stringValue == "100%" &&
+                   editor.activeTopicIDs == [root.id] && abs(frame.midX - canvas.bounds.midX) < 0.5 &&
+                   abs(frame.midY - canvas.bounds.midY) < 0.5,
+                   "The selected root opens at actual size in the center of the visible canvas")
     }
 
     private static func verifyRecentFiles(at folder: URL) throws {
@@ -188,6 +201,7 @@ enum EditorVerification {
         naming.string = draftName
         _ = initial.control(initial.surface.documentNameField, textView: naming, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         let a = try waitForFile(first)
+        try expectRootAtActualSize(a)
         let saved = MindDocument()
         try saved.read(from: savedDraft, ofType: type)
         try expect(saved.workbook.sheets[0].root.children().count == 1 && a.surface.recentSidebar === panel,
@@ -199,6 +213,7 @@ enum EditorVerification {
         typing.string = "侧栏切换前正在输入的内容"
         panel.onOpen?(second)
         let b = try waitForFile(second)
+        try expectRootAtActualSize(b)
         try saved.read(from: first, ofType: type)
         try expect(saved.workbook.sheets[0].root.title == "侧栏切换前正在输入的内容" &&
                    (b.document as? MindDocument)?.history.canUndo == false, "Switching saves inline text and isolates document undo")
@@ -208,6 +223,62 @@ enum EditorVerification {
         b.surface.recentFiles.performClick(nil)
         try expect(b.surface.showsRecents && b.surface.isOutlineMode && !b.surface.outline.isHiddenOrHasHiddenAncestor,
                    "The recent sidebar also works alongside the full outline")
+    }
+
+    private static func verifySheetTabs(at folder: URL) throws {
+        let titles = ["专题课", "杜邦分析", "画布 3", "画布 4", "画布 5", "如果画布名称过长也能双击修改完整名称"]
+        let file = folder.appendingPathComponent("sheet-tabs-" + mapID() + ".xmind")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try XMindFile().encode(Workbook(sheets: titles.map { newSheet($0) })).write(to: file)
+        guard let document = try NSDocumentController.shared.makeDocument(withContentsOf: file, ofType: type) as? MindDocument else {
+            throw Failure("Could not open the six-sheet workbook")
+        }
+        defer { document.close() }
+        document.makeWindowControllers()
+        document.showWindows()
+        guard let editor = document.windowControllers.first as? EditorController, let window = editor.window else {
+            throw Failure("Missing sheet tab window")
+        }
+        let surface = editor.surface
+        surface.layoutSubtreeIfNeeded()
+        guard let strip = surface.tabButtons.first?.enclosingScrollView else { throw Failure("Missing scrollable sheet tabs") }
+        try expect(surface.status.isHidden && surface.status.stringValue.isEmpty, "The idle map footer has no gesture instructions")
+        try expect(surface.tabButtons.map(\.title) == titles &&
+                   surface.tabButtons.allSatisfy { !$0.isHidden && strip.documentVisibleRect.contains($0.frame) },
+                   "All six sheet titles are directly visible in workbook order")
+        try expectRootAtActualSize(editor)
+        try verifyWheelPanning(in: surface.canvas)
+        surface.tabButtons[1].performClick(nil)
+        try expect(editor.sheetIndex == 1, "Clicking the second tab selects its sheet")
+        try expectRootAtActualSize(editor)
+        surface.canvas.zoomBy(1.5)
+        surface.tabButtons[1].performClick(nil)
+        editor.refresh()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        try expect(surface.canvas.zoom == 1.5, "The current sheet keeps manual zoom through a click and refresh")
+
+        let extra = (1...12).map { newSheet("较长的工作画布名称 \($0)") }
+        document.change("增加验收画布") { $0.sheets.append(contentsOf: extra); return true }
+        window.setContentSize(CGSize(width: 810, height: 480))
+        surface.layoutSubtreeIfNeeded()
+        guard let last = surface.tabButtons.last, let row = strip.documentView else { throw Failure("Missing last tab") }
+        try expect(row.frame.width > strip.contentSize.width && strip.frame.maxX <= surface.tabPlus.frame.minX &&
+                   surface.tabPlus.frame.maxX < surface.zoomOut.frame.minX, "Overflow leaves Add and Zoom available")
+        row.scrollToVisible(last.frame)
+        editor.refresh()
+        try expect(strip.documentVisibleRect.contains(last.frame), "Scrolling to distant tabs survives a document refresh")
+        last.performClick(nil)
+        try expect(editor.sheetIndex == titles.count + extra.count - 1, "An overflow tab switches to the correct sheet")
+        surface.tabPlus.performClick(nil)
+        guard let added = surface.tabButtons.last else { throw Failure("Missing new sheet tab") }
+        try expect(editor.sheetIndex == surface.tabButtons.count - 1 && strip.documentVisibleRect.contains(added.frame),
+                   "Adding a sheet reveals its selected tab")
+        editor.renameSheet()
+        try expect(!surface.tabNameField.isHidden && strip.documentVisibleRect.contains(surface.tabNameField.frame),
+                   "Inline renaming stays visible inside the scrolled tab strip")
+        editor.deleteSheet()
+        try expectRootAtActualSize(editor)
+        print("PASS: Expanded sheet tabs, overflow, inline rename, and 100% root-centered navigation")
     }
 
     private static func verifyBoundarySpacing(at folder: URL) throws {
@@ -606,6 +677,14 @@ enum EditorVerification {
         print("3,021 topics loaded and laid out in \(milliseconds) ms")
         if let bigEditor, let scene = bigEditor.surface.canvas.scene,
            let root = scene.byID[scene.rootID], let target = scene.nodes.first(where: { $0.parent == root.id }) {
+            let canvas = bigEditor.surface.canvas
+            try expectRootAtActualSize(bigEditor)
+            canvas.zoomBy(1.2)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            try expect(canvas.zoom == 1.2, "Opening a large file never overrides an immediate manual zoom")
+            canvas.fit()
+            try expect(canvas.zoom < 1 && canvas.bounds.contains(canvas.viewport(scene.bounds)),
+                       "Explicit Fit still shows the entire large map")
             let start = ProcessInfo.processInfo.systemUptime
             bigEditor.canvasConnect(from: root.id, to: target.id)
             let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000
@@ -1601,6 +1680,31 @@ enum EditorVerification {
             try expect(document.workbook.topic(topic.id, in: 0)?.title == topic.title, "One undo restores a long edit")
         }
         canvas.fit()
+    }
+
+    private static func verifyWheelPanning(in canvas: MapCanvas) throws {
+        guard let scene = canvas.scene, let root = scene.byID[scene.rootID] else { throw Failure("Missing scroll target") }
+        defer { canvas.centerOnRoot() }
+        func check(_ unit: CGScrollEventUnit, x: Int32 = 0, y: Int32, points: CGFloat,
+                   phase: CGScrollPhase? = nil, momentum: CGMomentumScrollPhase? = nil) throws {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: unit, wheelCount: 2,
+                                   wheel1: y, wheel2: x, wheel3: 0) else { throw Failure("Missing scroll event") }
+            if let phase { cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue)) }
+            if let momentum { cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentum.rawValue)) }
+            guard let event = NSEvent(cgEvent: cg) else { throw Failure("Missing native wheel event") }
+            let before = canvas.viewport(root.rect), zoom = canvas.zoom
+            canvas.scrollWheel(with: event)
+            let after = canvas.viewport(root.rect)
+            try expect(abs(after.midX - before.midX - CGFloat(x) * points) < 0.01 &&
+                       abs(after.midY - before.midY - CGFloat(y) * points) < 0.01 && canvas.zoom == zoom,
+                       "Wheel and gesture events pan by the expected screen distance at the current zoom")
+        }
+        try check(.line, y: 1, points: 20)
+        canvas.zoomBy(1.5)
+        try check(.line, x: 2, y: -3, points: 20)
+        try check(.pixel, y: -7, points: 2)
+        try check(.pixel, x: -3, y: 7, points: 1, phase: .changed)
+        try check(.pixel, y: 4, points: 1, momentum: .begin)
     }
 
     private static func verifyRightPan(_ editor: EditorController, in window: NSWindow) throws {

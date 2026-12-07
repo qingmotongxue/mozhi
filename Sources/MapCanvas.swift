@@ -558,11 +558,20 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
+    func centerOnRoot() {
+        guard let scene, let root = scene.byID[scene.rootID] else { return }
+        centerViewport(on: root.rect, zoom: 1, animated: false)
+    }
+
     func fit(animated: Bool = false) {
         guard let area = scene?.bounds, !area.isNull, bounds.width > 30, bounds.height > 30 else { return }
         let horizontal = (bounds.width - 66) / max(1, area.width)
         let vertical = (bounds.height - 66) / max(1, area.height)
         let scale = max(0.005, min(1.1, horizontal, vertical))
+        centerViewport(on: area, zoom: scale, animated: animated)
+    }
+
+    private func centerViewport(on area: CGRect, zoom scale: CGFloat, animated: Bool) {
         let targetOrigin = CGPoint(x: bounds.midX - area.midX * scale, y: bounds.midY - area.midY * scale)
         positioned = true
         moveViewport(to: Viewport(zoom: scale, origin: targetOrigin), animated: animated)
@@ -1375,7 +1384,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
 
     private func world(_ point: CGPoint) -> CGPoint { CGPoint(x: (point.x - origin.x) / zoom, y: (point.y - origin.y) / zoom) }
 
-    private func viewport(_ rect: CGRect) -> CGRect {
+    func viewport(_ rect: CGRect) -> CGRect {
         CGRect(x: rect.minX * zoom + origin.x, y: rect.minY * zoom + origin.y, width: rect.width * zoom, height: rect.height * zoom)
     }
 
@@ -2025,8 +2034,16 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         } else {
             viewportMotion = nil
             foldControl = nil
-            origin.x += event.scrollingDeltaX
-            origin.y += event.scrollingDeltaY
+            let pointsPerUnit: CGFloat
+            if !event.hasPreciseScrollingDeltas {
+                pointsPerUnit = 20  // Discrete wheels report lines.
+            } else if event.phase.isEmpty && event.momentumPhase.isEmpty {
+                pointsPerUnit = 2   // High-resolution wheels can report points without a gesture.
+            } else {
+                pointsPerUnit = 1   // Trackpad gestures and inertia already report point distances.
+            }
+            origin.x += event.scrollingDeltaX * pointsPerUnit
+            origin.y += event.scrollingDeltaY * pointsPerUnit
             updateEditorFrame()
             needsDisplay = true
         }

@@ -367,7 +367,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             (surface.layoutChoice, #selector(chooseLayout)), (surface.toggleOutline, #selector(toggleOutline)),
             (surface.toggleOutlineView, #selector(toggleOutlineView)),
             (surface.toggleAppearance, #selector(toggleNightMode)), (surface.share, #selector(showShareMenu)),
-            (surface.tabPlus, #selector(addSheet)), (surface.tabMenu, #selector(changeSheetFromPopup)),
+            (surface.tabPlus, #selector(addSheet)),
             (surface.zoomOut, #selector(zoomOut)), (surface.zoomIn, #selector(zoomIn)), (surface.fit, #selector(fit)),
             (surface.search, #selector(searchChanged))
         ]
@@ -387,13 +387,13 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         let context = NSMenu()
         context.addItem(actionItem("重命名当前画布", #selector(renameSheet)))
         context.addItem(actionItem("删除当前画布", #selector(deleteSheet)))
-        surface.tabMenu.menu?.autoenablesItems = false
         surface.tabPlus.menu = context
     }
 
     func refresh(reset: Bool = false) {
         guard let model, model.workbook.sheets.indices.contains(sheetIndex) else { return }
         let sheet = model.workbook.sheets[sheetIndex]
+        let openingSheet = reset || sheetID != sheet.id || surface.canvas.documentScene?.rootID != sheet.root.id
         sheetID = sheet.id
         let branches = sheet.root.children() + sheet.root.children("detached")
         var used = Set(branches.compactMap { branchColors[$0.id] })
@@ -403,8 +403,8 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             used.insert(color)
         }
         let scene = MapScene(sheet: sheet, expanded: expanded, branchColors: branchColors, image: model.image(for:))
-        surface.canvas.replaceScene(scene, animated: !reset)
-        if reset { seedSelection(sheet.root.id) }
+        surface.canvas.replaceScene(scene, animated: !openingSheet)
+        if openingSheet { seedSelection(sheet.root.id) }
         else {
             let hadSelection = !selectedIDs.isEmpty
             selectedIDs = selectedIDs.filter { scene.byID[$0] != nil }
@@ -429,13 +429,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         refreshOutline()
         refreshTabs()
         surface.layoutSubtreeIfNeeded()
-        if reset {
-            surface.canvas.fit()
-            DispatchQueue.main.async { [weak self] in
-                self?.surface.layoutSubtreeIfNeeded()
-                self?.surface.canvas.fit()
-            }
-        }
+        if openingSheet { surface.canvas.centerOnRoot() }
         updateStatus()
     }
 
@@ -457,26 +451,18 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
 
     private func refreshTabs() {
         guard let sheets = model?.workbook.sheets else { return }
-        let newTitles = [sheetID] + sheets.flatMap { [$0.id, $0.title] }
+        defer { surface.selectTab(at: sheetIndex) }
+        let newTitles = sheets.flatMap { [$0.id, $0.title] }
         guard newTitles != tabTitles else { return }
         tabTitles = newTitles
-        surface.usesTabMenu = sheets.count > 4
-        surface.tabMenu.removeAllItems()
-        for sheet in sheets {
-            let item = NSMenuItem(title: sheet.title.isEmpty ? "未命名画布" : sheet.title,
-                                  action: #selector(changeSheetFromMenu(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = sheet.id
-            surface.tabMenu.menu?.addItem(item)
-        }
-        surface.tabButtons = surface.usesTabMenu ? [] : sheets.enumerated().map { index, sheet in
+        surface.tabButtons = sheets.enumerated().map { index, sheet in
             let title = sheet.title.isEmpty ? "未命名画布" : sheet.title
-            let tab = EditorButton(String(title.prefix(8)), help: title)
+            let tab = EditorButton(title, help: title)
+            tab.cell?.lineBreakMode = .byTruncatingTail
             tab.tag = index
             tab.target = self
             tab.action = #selector(changeSheetFromButton)
             tab.doubleClickAction = #selector(renameTabFromButton(_:))
-            tab.activate(sheet.id == sheetID)
             let menu = NSMenu()
             let rename = actionItem("重命名画布", #selector(renameTab(_:)))
             rename.representedObject = sheet.id
@@ -487,7 +473,6 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             tab.menu = menu
             return tab
         }
-        surface.tabMenu.selectItem(at: sheetIndex)
     }
 
     private func refreshOutline() {
@@ -1358,6 +1343,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
 
     private func updateStatus() {
         surface.relation.activate(surface.canvas.isLinking)
+        let previous = surface.status.stringValue
         if let dragStatus {
             surface.status.stringValue = dragStatus
         } else if !surface.documentNameField.isHidden {
@@ -1380,11 +1366,12 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         } else if surface.isOutlineMode {
             surface.status.stringValue = "双击编辑   Tab 添加子主题   ⌘3 返回导图视图"
         } else if model?.container.isLegacy == true {
-            surface.status.stringValue = "XMind 8 文件 · 拖动空白框选"
+            surface.status.stringValue = "XMind 8 文件"
         } else {
-            surface.status.stringValue = "拖动空白框选   右键拖动画布   空格编辑"
+            surface.status.stringValue = ""
         }
         surface.status.toolTip = selectionTip
+        if surface.status.stringValue != previous { surface.needsLayout = true }
     }
 
     func reportError(_ error: Error) {
@@ -1797,20 +1784,11 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             if sheetID == id { sheetID = workbook.sheets[min(index, workbook.sheets.count - 1)].id; seedSelection("") }
             return true
         }
-        surface.canvas.fit()
     }
 
     @objc private func changeSheetFromButton(_ sender: NSButton) {
         guard let sheets = model?.workbook.sheets, sheets.indices.contains(sender.tag) else { return }
         switchSheet(to: sheets[sender.tag].id)
-    }
-
-    @objc private func changeSheetFromPopup(_ sender: NSPopUpButton) {
-        if let id = sender.selectedItem?.representedObject as? String { switchSheet(to: id) }
-    }
-
-    @objc private func changeSheetFromMenu(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String { switchSheet(to: id) }
     }
 
     @objc private func chooseLayout() {

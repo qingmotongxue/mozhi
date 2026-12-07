@@ -454,6 +454,21 @@ final class TopicInfoFields: EditorPlane {
     }
 }
 
+private final class SheetTabScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        guard let documentView, documentView.frame.width > contentView.bounds.width,
+              abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let distance = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : horizontalLineScroll)
+        var visible = contentView.bounds
+        visible.origin.x -= distance
+        contentView.scroll(to: contentView.constrainBoundsRect(visible).origin)
+        reflectScrolledClipView(contentView)
+    }
+}
+
 final class EditorSurface: EditorPlane {
     let canvas = MapCanvas()
     let outline = OutlineTable()
@@ -486,7 +501,8 @@ final class EditorSurface: EditorPlane {
     }()
     let share = EditorButton("", icon: "square.and.arrow.up", help: "分享 · 保存与导出")
     let tabPlus = EditorButton("", icon: "plus", help: "新增画布")
-    let tabMenu = NSPopUpButton()
+    private let tabScroll = SheetTabScrollView()
+    private let tabRow = EditorPlane()
     let tabNameField = NSTextField()
     let zoomOut = EditorButton("", icon: "minus", help: "缩小")
     let zoomIn = EditorButton("", icon: "plus", help: "放大")
@@ -496,12 +512,14 @@ final class EditorSurface: EditorPlane {
     var tabButtons: [EditorButton] = [] {
         didSet {
             oldValue.forEach { $0.removeFromSuperview() }
-            tabButtons.forEach { footer.addSubview($0) }
+            tabButtons.forEach { tabRow.addSubview($0) }
+            selectedTabIndex = nil
             needsLayout = true
         }
     }
-    var usesTabMenu = false { didSet { needsLayout = true } }
+    private var selectedTabIndex: Int?
     private var renamingTabIndex: Int?
+    private var revealTabOnLayout = false
     var topicInfoFields: TopicInfoFields? {
         didSet {
             oldValue?.removeFromSuperview()
@@ -572,7 +590,16 @@ final class EditorSurface: EditorPlane {
         [documentName, documentNameField, newFile, openFile, toolbarRule, child, sibling, summary, boundary, relation, insertContent,
          layoutChoice, toggleOutline, toggleOutlineView, toggleAppearance, aiConnection, share].forEach { toolbar.addSubview($0) }
         [outlineTab, recentFiles, outlineCount, search, scroll].forEach { sidebar.addSubview($0) }
-        [tabPlus, tabMenu, tabNameField, zoomOut, zoomLabel, zoomIn, fit, status].forEach { footer.addSubview($0) }
+        [tabScroll, tabPlus, zoomOut, zoomLabel, zoomIn, fit, status].forEach { footer.addSubview($0) }
+        tabScroll.drawsBackground = false
+        tabScroll.hasHorizontalScroller = true
+        tabScroll.scrollerStyle = .overlay
+        tabScroll.autohidesScrollers = true
+        tabScroll.horizontalScroller?.controlSize = .small
+        tabScroll.verticalScrollElasticity = .none
+        tabScroll.documentView = tabRow
+        tabScroll.setAccessibilityLabel("子画布")
+        tabRow.addSubview(tabNameField)
         documentName.opensOnDoubleClick = true
         documentName.alignment = .center
         documentName.cell?.lineBreakMode = .byTruncatingTail
@@ -619,9 +646,6 @@ final class EditorSurface: EditorPlane {
         column.resizingMask = .autoresizingMask
         outline.addTableColumn(column)
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        tabMenu.font = .systemFont(ofSize: 12)
-        tabMenu.bezelStyle = .rounded
-        tabMenu.setAccessibilityLabel("切换画布")
         updateAppearanceButton()
     }
 
@@ -697,8 +721,20 @@ final class EditorSurface: EditorPlane {
         needsLayout = true
     }
 
+    func selectTab(at index: Int) {
+        guard selectedTabIndex != index else { return }
+        selectedTabIndex = index
+        for (i, button) in tabButtons.enumerated() {
+            button.activate(i == index)
+            button.setAccessibilityValue(i == index ? 1 : 0)
+        }
+        revealTabOnLayout = true
+        needsLayout = true
+    }
+
     func showTabNameField(at index: Int, name: String) {
         renamingTabIndex = index
+        revealTabOnLayout = true
         tabNameField.stringValue = name
         tabNameField.isHidden = false
         needsLayout = true
@@ -735,25 +771,37 @@ final class EditorSurface: EditorPlane {
         layoutClipboardFeedback()
         layoutOutline(width: w, height: body, sidebarWidth: left)
 
-        var x: CGFloat = 13
-        tabMenu.isHidden = !usesTabMenu || renamingTabIndex != nil
-        if usesTabMenu {
-            tabMenu.frame = CGRect(x: x, y: 7, width: 174, height: 28)
-            tabNameField.frame = tabMenu.frame.insetBy(dx: 0, dy: 2)
-            x += 179
-        }
+        layoutFooter(width: w, height: footHeight)
+    }
+
+    private func layoutFooter(width w: CGFloat, height: CGFloat) {
+        var x: CGFloat = 0
         for (index, button) in tabButtons.enumerated() {
             let editing = index == renamingTabIndex
-            button.isHidden = usesTabMenu || editing
-            if !usesTabMenu {
-                let width = editing ? 152 : max(63, min(115, button.intrinsicContentSize.width + 10))
-                button.frame = CGRect(x: x, y: 7, width: width, height: 28)
-                if editing { tabNameField.frame = button.frame.insetBy(dx: 0, dy: 2) }
-                x += width + 4
-            }
+            let width = max(editing ? 152 : 63, min(184, ceil(button.attributedTitle.size().width) + 20))
+            button.frame = CGRect(x: x, y: 7, width: width, height: 28)
+            button.isHidden = editing
+            if editing { tabNameField.frame = button.frame.insetBy(dx: 0, dy: 2) }
+            x = button.frame.maxX + 4
         }
+        let controlsStart = isOutlineMode ? w - 13 : w - 164
+        let rowWidth = max(0, x - 4)
+        let statusSpace = status.stringValue.isEmpty ? 0 : min(ceil(status.intrinsicContentSize.width) + 9, w * 0.3)
+        let stripWidth = min(rowWidth, max(0, controlsStart - 13 - 34 - statusSpace))
+        let resized = stripWidth != tabScroll.frame.width
+        tabScroll.frame = CGRect(x: 13, y: 0, width: stripWidth, height: height)
+        tabRow.setFrameSize(CGSize(width: rowWidth, height: tabScroll.contentSize.height))
+        if resized || revealTabOnLayout {
+            if let index = renamingTabIndex ?? selectedTabIndex, tabButtons.indices.contains(index) {
+                tabRow.scrollToVisible(tabButtons[index].frame)
+            }
+            revealTabOnLayout = false
+        }
+        x = tabScroll.frame.maxX + 4
         tabPlus.frame = CGRect(x: x, y: 7, width: 30, height: 28)
-        status.frame = CGRect(x: x + 39, y: 13, width: max(0, w - x - (isOutlineMode ? 53 : 199)), height: 17)
+        let statusX = tabPlus.frame.maxX + 9
+        status.frame = CGRect(x: statusX, y: 13, width: max(0, controlsStart - statusX), height: 17)
+        status.isHidden = status.stringValue.isEmpty || status.frame.width < 1
         [zoomOut, zoomLabel, zoomIn, fit].forEach { $0.isHidden = isOutlineMode }
         zoomOut.frame = CGRect(x: w - 156, y: 7, width: 29, height: 28)
         zoomLabel.frame = CGRect(x: w - 126, y: 14, width: 47, height: 16)
