@@ -14,10 +14,29 @@ var fixtures = Path.GetFullPath(args[0]);
 var output = Directory.CreateDirectory(Path.GetFullPath(args[1])).FullName;
 static void Check(bool valid,string message) { if (!valid) throw new InvalidOperationException(message); }
 
+var markdownSource = Path.Combine(fixtures,"markdown-outline.xmind");
+var markdownDoc = MapDocument.Open(markdownSource);
+var originalMarkdownSource = File.ReadAllBytes(markdownSource);
+var markdownTarget = Path.Combine(output,"多画布.v2.md");
+File.WriteAllText(markdownTarget,"旧内容");
+markdownDoc.ExportMarkdown(markdownTarget);
+Check(File.ReadAllBytes(markdownTarget).SequenceEqual(File.ReadAllBytes(Path.Combine(fixtures,"markdown-expected.md"))),
+    "Markdown export preserves sheets, nested folded topics, notes, labels, links and UTF-8");
+markdownDoc.Sheets[0].Root.Title = "尚未保存的修改";
+markdownDoc.ExportMarkdown(markdownTarget);
+Check(File.ReadAllText(markdownTarget).Contains("尚未保存的修改"),"export includes current edits");
+try { markdownDoc.ExportMarkdown(markdownSource); throw new Exception("export replaced the XMind document"); } catch(InvalidDataException) { }
+Check(markdownDoc.FilePath == markdownSource && originalMarkdownSource.SequenceEqual(File.ReadAllBytes(markdownSource)), "export keeps the source path and bytes");
+var draft = MapDocument.Create();
+draft.ExportMarkdown(Path.Combine(output,"草稿.md"));
+Check(draft.FilePath is null,"export leaves a draft untitled");
+Console.WriteLine("PASS Markdown outlines, original and draft preservation");
+
 foreach (var type in new[] { "modern","legacy" })
 {
     string path = Path.Combine(fixtures,type+"-original.xmind"), saved = Path.Combine(output,"windows-"+type+".xmind");
     var doc = MapDocument.Open(path);
+    doc.ExportMarkdown(Path.Combine(output,type + ".md"));
     var sheet = doc.Sheets[0];
     var row = sheet.Find(type == "modern" ? "left" : "legacy-child");
     Check(row.Topic.HasRichNotes,"rich fixture");

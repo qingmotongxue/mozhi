@@ -69,7 +69,17 @@ internal sealed partial class EditorWindow : Form
     {
         var tool = new FlowLayoutPanel { Dock=DockStyle.Top, Height=43, Padding=new Padding(4,3,0,0), AutoScroll=true, WrapContents=false };
         void Tool(string name,Action act,bool primary=false) => tool.Controls.Add(ButtonFor(name,act,primary));
-        Tool("新建",New); Tool("打开",ChooseOpen); Tool("保存",()=>Save(false));
+        Tool("新建",New); Tool("打开",ChooseOpen);
+        var fileMenu = new ContextMenuStrip();
+        fileMenu.Items.Add("另存为…",null,(_,_)=>Save(true));
+        fileMenu.Items.Add("导出为 Markdown (.md)…",null,(_,_)=>Save(true, markdown: true));
+        fileMenu.Items.Add("最近打开",null,(_,_)=>sideTabs.SelectedIndex=1);
+        var saveButton = ButtonFor("保存",()=>Save(false));
+        saveButton.ContextMenuStrip = fileMenu;
+        var saveOptions = ButtonFor("▾",()=>fileMenu.Show(saveButton, new Point(0,saveButton.Height)));
+        saveOptions.AccessibleName = "保存与导出";
+        tool.Controls.Add(saveButton);
+        tool.Controls.Add(saveOptions);
         Tool("＋ 子主题",()=>Add(false),true); Tool("同级主题",()=>Add(true)); Tool("折叠 / 展开",()=>Toggle(selected));
         var layouts = new ContextMenuStrip();
         foreach (var (name,value) in new[] { ("双向导图","org.xmind.ui.map.unbalanced"), ("向右逻辑图","org.xmind.ui.logic.right"), ("向左逻辑图","org.xmind.ui.logic.left") })
@@ -109,10 +119,6 @@ internal sealed partial class EditorWindow : Form
         menu.Items.Add("删除主题",null,(_,_)=>Delete());
         outline.NodeMouseClick += (_,e) => { if (e.Button == MouseButtons.Right) outline.SelectedNode = e.Node; };
         outline.ContextMenuStrip=menu;
-        var fileMenu = new ContextMenuStrip();
-        fileMenu.Items.Add("另存为…",null,(_,_)=>Save(true));
-        fileMenu.Items.Add("最近打开",null,(_,_)=>sideTabs.SelectedIndex=1);
-        tool.Controls[2].ContextMenuStrip=fileMenu;
     }
 
     void BuildInspector()
@@ -396,18 +402,40 @@ internal sealed partial class EditorWindow : Form
         }
         catch(Exception e) { Error(e); }
     }
-    bool Save(bool saveAs)
+    bool Save(bool saveAs, bool markdown = false)
     {
         if (!CommitInputs()) return false;
         var path=doc.FilePath;
         if (saveAs || path is null)
         {
-            using var picker=new SaveFileDialog { Filter="XMind 思维导图 (*.xmind)|*.xmind", DefaultExt="xmind", AddExtension=true, OverwritePrompt=true,
-                FileName=path is null?"未命名.xmind":Path.GetFileName(path) };
+            var extension = markdown ? "md" : "xmind";
+            var stem = path is null ? "未命名" : Path.GetFileNameWithoutExtension(path);
+            using var picker = new SaveFileDialog {
+                Filter = "XMind 导图 (*.xmind)|*.xmind|Markdown 大纲 (*.md)|*.md",
+                FilterIndex = markdown ? 2 : 1, DefaultExt = extension, AddExtension = true, OverwritePrompt = true,
+                FileName = stem + "." + extension, InitialDirectory = Path.GetDirectoryName(path) ?? ""
+            };
+            picker.FileOk += (_, e) => {
+                var expected = picker.FilterIndex == 2 ? ".md" : ".xmind";
+                if (Path.GetExtension(picker.FileName).Equals(expected, StringComparison.OrdinalIgnoreCase)) return;
+                e.Cancel = true;
+                MessageBox.Show("所选格式的文件名需以 " + expected + " 结尾。", "墨枝", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            };
             if (picker.ShowDialog(this)!=DialogResult.OK) return false;
             path=picker.FileName;
+            markdown = picker.FilterIndex == 2;
         }
-        try { doc.Save(path); savedRevision=revision; Remember(path); Caption(); Notice("已保存"); return true; }
+        try
+        {
+            if (markdown)
+            {
+                doc.ExportMarkdown(path);
+                Notice("已导出 Markdown");
+                return true;
+            }
+            doc.Save(path); savedRevision=revision; Remember(path); Caption(); Notice("已保存");
+            return true;
+        }
         catch(Exception e) { Error(e); return false; }
     }
     bool MayLeave()
@@ -415,7 +443,7 @@ internal sealed partial class EditorWindow : Form
         if (!CommitInputs()) return false;
         if (!Dirty) return true;
         var answer=MessageBox.Show(this,"保存当前导图的修改吗？","墨枝",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);
-        return answer==DialogResult.No || (answer==DialogResult.Yes && Save(false));
+        return answer==DialogResult.No || (answer==DialogResult.Yes && Save(false) && !Dirty);
     }
 
     void ReadRecent()

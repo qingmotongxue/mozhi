@@ -121,7 +121,7 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
         command("所有画布 · XMind (.xmind)…", #selector(EditorController.exportXMind), to: exports)
         command("当前画布 · PNG…", #selector(EditorController.exportPNG), to: exports)
         command("当前画布 · PDF…", #selector(EditorController.exportPDF), to: exports)
-        command("所有画布 · Markdown…", #selector(EditorController.exportMarkdown), to: exports)
+        command("所有画布 · Markdown (.md)…", #selector(EditorController.exportMarkdown), to: exports)
 
         let edit = addMenu("编辑", to: bar)
         add("撤销", #selector(undo(_:)), key: "z", to: edit, target: self)

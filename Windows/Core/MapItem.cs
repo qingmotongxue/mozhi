@@ -156,17 +156,16 @@ public sealed partial class Topic : MapItem
         }
     }
 
+    internal string? StoredPlainNote => Json is null ? Child(Child(Xml, "notes"), "plain")?.Value
+        : ((Json["notes"] as JsonObject)?["plain"] as JsonObject)?["content"] is JsonValue text ? text.ToString() : null;
+
     public string Notes
     {
         get
         {
-            if (Json is null)
-            {
-                var notes = Child(Xml, "notes");
-                return Child(notes, "plain")?.Value ?? Child(notes, "html")?.Value ?? "";
-            }
+            if (StoredPlainNote is { } plain) return plain;
+            if (Json is null) return Child(Child(Xml, "notes"), "html")?.Value ?? "";
             var data = Json["notes"] as JsonObject;
-            if ((data?["plain"] as JsonObject)?["content"] is JsonValue plain) return plain.ToString();
             if ((data?["ops"] as JsonObject)?["ops"] is JsonArray ops)
                 return string.Concat(ops.OfType<JsonObject>().Select(op => op["insert"] is JsonValue v ? v.ToString() : "")).TrimEnd('\n');
             if (data?["html"] is JsonObject html && html["content"] is JsonObject body && body["paragraphs"] is JsonArray paragraphs)

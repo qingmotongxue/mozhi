@@ -65,6 +65,29 @@ final class MindDocument: NSDocument {
         save(to: url, ofType: Self.xmindType, for: .saveToOperation, completionHandler: completion)
     }
 
+    func saveWorkbook(to url: URL, format: WorkbookFormat, completion: @escaping (Error?) -> Void) {
+        guard url.pathExtension.lowercased() == format.rawValue else {
+            completion(CocoaError(.fileWriteInvalidFileName, userInfo: [
+                NSLocalizedDescriptionKey: "文件名需以 .\(format.rawValue) 结尾。"
+            ]))
+            return
+        }
+        switch format {
+        case .markdown:
+            do {
+                try Data(workbook.markdown().utf8).write(to: url, options: .atomic)
+                completion(nil)
+            } catch { completion(error) }
+        case .xmind:
+            if let other = NSDocumentController.shared.document(for: url), other !== self {
+                completion(CocoaError(.fileWriteFileExists, userInfo: [NSLocalizedDescriptionKey: "该导图已打开，请选择另一个文件名。"]))
+                return
+            }
+            let operation: SaveOperationType = url.standardizedFileURL == fileURL?.standardizedFileURL ? .saveOperation : .saveAsOperation
+            save(to: url, ofType: Self.xmindType, for: operation, completionHandler: completion)
+        }
+    }
+
     static func localLibrary() throws -> URL {
         let files = FileManager.default
         #if MOZHI_VERIFY
@@ -1439,11 +1462,13 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
     @objc func saveFile() {
         commitPending()
-        if !renamingFile { model?.save(nil) }
+        guard let model, !renamingFile else { return }
+        if model.fileURL == nil { chooseWorkbookDestination(.xmind) }
+        else { model.save(nil) }
     }
     @objc func saveAsFile() {
         commitPending()
-        if !renamingFile { model?.saveAs(nil) }
+        if !renamingFile { chooseWorkbookDestination(.xmind) }
     }
     @objc func renameFile() {
         guard let model, !renamingFile, surface.documentNameField.isHidden, window?.attachedSheet == nil else { return }
@@ -1888,7 +1913,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         menu.addItem(actionItem("所有画布 · XMind (.xmind)…", #selector(exportXMind)))
         menu.addItem(actionItem("当前画布 · PNG…", #selector(exportPNG)))
         menu.addItem(actionItem("当前画布 · PDF…", #selector(exportPDF)))
-        menu.addItem(actionItem("所有画布 · Markdown…", #selector(exportMarkdown)))
+        menu.addItem(actionItem("所有画布 · Markdown (.md)…", #selector(exportMarkdown)))
         return menu
     }
 
@@ -1906,9 +1931,19 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
     @objc func exportMarkdown() {
         commitPending()
-        guard let model else { return }
-        let type = UTType(filenameExtension: "md") ?? .plainText
-        saveExport(name: model.displayName + ".md", type: type) { Data(model.workbook.markdown().utf8) }
+        if !renamingFile { chooseWorkbookDestination(.markdown) }
+    }
+
+    private func chooseWorkbookDestination(_ format: WorkbookFormat) {
+        guard let model, let window, window.attachedSheet == nil else { return }
+        let name = model.fileURL?.deletingPathExtension().lastPathComponent ?? model.displayName ?? "未命名"
+        let dialog = WorkbookSavePanel(stem: name, directory: model.fileURL?.deletingLastPathComponent(), format: format)
+        dialog.panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = dialog.panel.url else { return }
+            model.saveWorkbook(to: url, format: dialog.format) { error in
+                if let error { self?.reportError(error) }
+            }
+        }
     }
 
     private func exportCanvas(_ format: String, type: UTType) {

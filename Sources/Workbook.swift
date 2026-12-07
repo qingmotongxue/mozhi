@@ -528,8 +528,8 @@ struct Workbook {
 
     func markdown() -> String {
         sheets.map { sheet in
-            let header = sheet.title.isEmpty ? "未命名画布" : Self.inline(sheet.title)
-            return "# \(header)\n\n" + Self.markdown(sheet.root, depth: 0, notes: true).joined(separator: "\n")
+            let header = sheet.title.isEmpty ? "未命名画布" : Self.markdownText(sheet.title)
+            return "# \(header)\n\n" + Self.markdown(sheet.root, depth: 0).joined(separator: "\n")
         }.joined(separator: "\n\n---\n\n") + "\n"
     }
 
@@ -569,18 +569,27 @@ struct Workbook {
         return read(level: 0)
     }
 
-    private static func markdown(_ topic: MapObject, depth: Int, notes: Bool) -> [String] {
+    private static func markdownText(_ value: String) -> String {
+        let line = value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: " ")
+        let escaped = line.replacingOccurrences(of: #"([\\\x60*_\[\]<>#~|])"#, with: #"\\$1"#, options: .regularExpression)
+        return escaped.replacingOccurrences(of: #"^(\s*(?:[0-9]{1,9})?)([+.)-])(?=\s|$)"#, with: #"$1\\$2"#, options: .regularExpression)
+    }
+
+    private static func markdown(_ topic: MapObject, depth: Int) -> [String] {
         let indent = String(repeating: "  ", count: depth)
-        var title = inline(topic.displayTitle)
-        if !topic.link.isEmpty, let url = URL(string: topic.link), ["http", "https"].contains(url.scheme ?? "") {
-            title = "[\(title.replacingOccurrences(of: "]", with: "\\]"))](<\(url.absoluteString)>)"
+        var title = markdownText(topic.displayTitle)
+        if !topic.link.isEmpty, let url = URL(string: topic.link), url.host != nil, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            title = "[\(title)](<\(url.absoluteString)>)"
         }
-        if !topic.labels.isEmpty { title += " · " + topic.labels.map(inline).joined(separator: "、") }
+        if !topic.labels.isEmpty { title += " · " + topic.labels.map(markdownText).joined(separator: "、") }
         var lines = [indent + "- " + title]
-        if notes {
-            lines += topic.noteText.split(whereSeparator: \.isNewline).map { indent + "  > " + String($0) }
+        let note = topic.noteText.trimmingCharacters(in: .newlines)
+        if !note.isEmpty {
+            lines += note.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map {
+                indent + "  >" + ($0.isEmpty ? "" : " " + String($0))
+            }
         }
-        lines += visibleGroups.flatMap { group in topic.children(group).flatMap { markdown($0, depth: depth + 1, notes: notes) } }
+        lines += visibleGroups.flatMap { group in topic.children(group).flatMap { markdown($0, depth: depth + 1) } }
         return lines
     }
 

@@ -11,6 +11,11 @@ enum EditorVerification {
 
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--markdown-export") {
+                try verifyMarkdownExport(at: folder)
+                print("PASS: Native Save As, Markdown export, workbook structure and document identity")
+                exit(EXIT_SUCCESS)
+            }
             if CommandLine.arguments.contains("--windows-roundtrip") {
                 try verifyWindowsRoundTrip(at: folder)
                 print("PASS: macOS opened and edited both Windows files with rich text, boundaries, curves and pictures")
@@ -54,6 +59,7 @@ enum EditorVerification {
                 fflush(stdout)
                 exit(EXIT_SUCCESS)
             }
+            try verifyMarkdownExport(at: folder)
             try verifyTopicInserts(at: folder)
             try verifyContainers(at: folder)
             try verifyTimeline(at: folder)
@@ -77,6 +83,71 @@ enum EditorVerification {
 
     private static func expect(_ condition: Bool, _ message: String) throws {
         if !condition { throw Failure(message) }
+    }
+
+    private static func verifyMarkdownExport(at folder: URL) throws {
+        let files = FileManager.default
+        let source = folder.appendingPathComponent("markdown-outline.xmind")
+        let original = try Data(contentsOf: source)
+        let expected = try Data(contentsOf: folder.appendingPathComponent("markdown-expected.md"))
+        let doc = try MindDocument(contentsOf: source, ofType: type)
+        let editor = doc.attachEditor()
+        guard let window = editor.window else { throw Failure("Missing export window") }
+        defer { window.orderOut(nil); doc.close() }
+        window.orderBack(nil)
+        func waitFor(_ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(6)
+            while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.04)) }
+            return condition()
+        }
+        func savePanel() throws -> (NSSavePanel, NSPopUpButton) {
+            guard waitFor({ window.attachedSheet is NSSavePanel }), let panel = window.attachedSheet as? NSSavePanel,
+                  let row = panel.accessoryView as? NSStackView,
+                  let picker = row.arrangedSubviews.compactMap({ $0 as? NSPopUpButton }).first else {
+                throw Failure("Missing workbook format chooser")
+            }
+            return (panel, picker)
+        }
+        let stem = "导出-" + UUID().uuidString + ".v2"
+        let target = folder.appendingPathComponent(stem + ".md")
+        defer { try? files.removeItem(at: target) }
+        editor.saveAsFile()
+        let (panel, picker) = try savePanel()
+        try expect(picker.titleOfSelectedItem == WorkbookFormat.xmind.title, "Save As defaults to XMind")
+        panel.nameFieldStringValue = stem + ".xmind"
+        picker.selectItem(withTitle: WorkbookFormat.markdown.title)
+        try expect(picker.sendAction(picker.action, to: picker.target) && panel.nameFieldStringValue == stem + ".md" &&
+                   panel.allowedContentTypes.first?.preferredFilenameExtension == "md", "Changing format replaces only the suffix")
+        panel.cancel(nil)
+        try expect(waitFor({ window.attachedSheet == nil }) && !files.fileExists(atPath: target.path), "Cancel leaves no file")
+        var failure: Error?
+        doc.saveWorkbook(to: target, format: .markdown) { failure = $0 }
+        if let failure { throw failure }
+        let result = try Data(contentsOf: target)
+        try expect(result == expected && doc.fileURL == source, "All sheets, nested topics, notes, links and labels match the Markdown fixture")
+        editor.exportMarkdown()
+        let (sharePanel, sharePicker) = try savePanel()
+        try expect(sharePicker.titleOfSelectedItem == WorkbookFormat.markdown.title, "The direct export opens with Markdown selected")
+        sharePanel.cancel(nil)
+        try expect(waitFor({ window.attachedSheet == nil }), "Cancel dismisses the picker")
+
+        var refused = false
+        doc.saveWorkbook(to: source, format: .markdown) { refused = $0 != nil }
+        let unchanged = try Data(contentsOf: source)
+        try expect(refused && unchanged == original, "A Markdown export cannot replace the source XMind file")
+        let draft = MindDocument()
+        draft.change("输入") { book in book.sheets = [newSheet("新画布", root: newTopic("尚未保存的主题"))]; return true }
+        draft.saveWorkbook(to: target, format: .markdown) { failure = $0 }
+        if let failure { throw failure }
+        let draftText = try String(contentsOf: target, encoding: .utf8)
+        try expect(draft.fileURL == nil && draft.isDocumentEdited && draftText.contains("尚未保存的主题"), "Export includes edits and keeps a draft unsaved")
+        draft.close()
+        for kind in ["modern", "legacy"] {
+            let original = try MindDocument(contentsOf: folder.appendingPathComponent(kind + "-original.xmind"), ofType: type)
+            original.saveWorkbook(to: folder.appendingPathComponent(kind + ".md"), format: .markdown) { failure = $0 }
+            original.close()
+            if let failure { throw failure }
+        }
     }
 
     private static func expectRootAtActualSize(_ editor: EditorController) throws {
@@ -335,7 +406,7 @@ enum EditorVerification {
             if let failure { throw failure }
             try expect(finished, "Native document operation completed")
         }
-        try wait { doc.save(to: savedAs, ofType: type, for: .saveAsOperation, completionHandler: $0) }
+        try wait { doc.saveWorkbook(to: savedAs, format: .xmind, completion: $0) }
         try wait { doc.renameFile(to: "上新排期", completion: $0) }
         try wait { doc.exportCopy(to: copy, completion: $0) }
         doc.close()

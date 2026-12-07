@@ -56,6 +56,34 @@ modern_members = {
 }
 write_archive("modern-original.xmind", modern_members)
 
+folded = topic("md-branch", "1. 步骤", branch="folded", href="https://example.org/a_(b)?q=1&v=2",
+               labels=["发布", "待*确认*"], notes={"plain": {"content": "第一行\r\n\r\n第三行\n"}},
+               children={"attached": [topic("md-child", "折叠里的子主题 🌿",
+                   notes={"ops": {"ops": [{"insert": "富文本正文", "attributes": {"bold": True}}, {"insert": "\n"}]}})]})
+write_archive("markdown-outline.xmind", {"content.json": [
+    sheet("md-one", "计划 [A]", topic("md-root", "项目\r\n复盘", children={
+        "detached": [topic("md-free", "自由主题")], "summary": [topic("md-summary", "概要")], "attached": [folded]})),
+    sheet("md-two", "", topic("md-empty", "")),
+]})
+(directory / "markdown-expected.md").write_bytes(r"""# 计划 \[A\]
+
+- 项目 复盘
+  - [1\. 步骤](<https://example.org/a_(b)?q=1&v=2>) · 发布、待\*确认\*
+    > 第一行
+    >
+    > 第三行
+    - 折叠里的子主题 🌿
+      > 富文本正文
+  - 自由主题
+  - 概要
+
+---
+
+# 未命名画布
+
+- 未命名主题
+""".encode("utf-8"))
+
 legacy = """<?xml version="1.0" encoding="UTF-8"?>
 <xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" xmlns:xlink="http://www.w3.org/1999/xlink"
  xmlns:svg="http://www.w3.org/2000/svg" version="2.0">
