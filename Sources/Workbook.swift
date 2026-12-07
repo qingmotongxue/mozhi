@@ -44,6 +44,27 @@ func newSheet(_ title: String, root: MapObject = newTopic("中心主题")) -> Ma
     return ["id": mapID(), "class": "sheet", "title": title, "rootTopic": root]
 }
 
+enum TopicLink {
+    static func webURL(_ raw: String) -> URL? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
+        let hasScheme = URLComponents(string: value)?.scheme != nil
+        guard let url = URL(string: hasScheme ? value : "https://" + value),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""), let host = url.host, !host.isEmpty,
+              hasScheme || host.contains(".") || host == "localhost" else { return nil }
+        return url
+    }
+
+    static func canOpen(_ link: String) -> Bool {
+        if link.hasPrefix("xmind:#") { return link.count > 7 }
+        guard let url = URL(string: link) else { return false }
+        if url.isFileURL {
+            return url.path.hasPrefix("/") && (url.host == nil || url.host == "" || url.host == "localhost")
+        }
+        return ["https", "http"].contains(url.scheme?.lowercased() ?? "") && url.host != nil
+    }
+}
+
 extension Dictionary where Key == String, Value == Any {
     var id: String { self["id"] as? String ?? "" }
     var title: String { self["title"] as? String ?? "" }
@@ -66,13 +87,14 @@ extension Dictionary where Key == String, Value == Any {
     }
 
     var noteText: String {
-        let plain = (self["notes"] as? MapObject)?["plain"] as? MapObject
-        return plain?["content"] as? String ?? ""
+        guard let notes = self["notes"] as? MapObject else { return "" }
+        if let plain = (notes["plain"] as? MapObject)?["content"] as? String, !plain.isEmpty { return plain }
+        return TopicNotes.text(in: self).string
     }
 
     mutating func setPlainNotes(_ text: String) {
         var notes = self["notes"] as? MapObject ?? [:]
-        notes.removeValue(forKey: "html")
+        for key in ["html", "ops", "realHTML"] { notes.removeValue(forKey: key) }
         notes["plain"] = text.isEmpty ? nil : ["content": text]
         self["notes"] = notes.isEmpty ? nil : notes
     }
@@ -249,6 +271,22 @@ struct Workbook {
         var children = topic.children(step.group)
         edit(&children[step.index], path.dropFirst(), update)
         topic.setChildren(children, group: step.group)
+    }
+
+    mutating func setLink(_ href: String, on id: String, in index: Int) -> Bool {
+        guard let path = path(to: id, in: index) else { return false }
+        let previous = path.reduce(sheets[index].root) { $0.children($1.group)[$1.index] }
+        guard href != previous.link, previous.attachmentPath == nil || path.count < 191 else { return false }
+        updateTopic(at: path, in: index) { current in
+            // An XMind topic has a single href slot. Keep the embedded file reachable when that slot becomes a link.
+            if let attachment = current.attachmentPath {
+                var file = newTopic((attachment as NSString).lastPathComponent)
+                file["href"] = current.link
+                current.setChildren(current.children() + [file])
+            }
+            current["href"] = href.isEmpty ? nil : href
+        }
+        return true
     }
 
     mutating func insert(_ topics: [MapObject], after selection: String, in sheetIndex: Int, sibling: Bool) {

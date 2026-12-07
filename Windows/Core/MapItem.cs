@@ -1,0 +1,275 @@
+using System.Text.Json.Nodes;
+using System.Xml.Linq;
+
+namespace Mozhi.Core;
+
+// Edit the original JSON or XML tree so attributes, styles and richer content survive a round trip.
+public class MapItem
+{
+    internal JsonObject? Json { get; }
+    internal XElement? Xml { get; }
+    internal MapItem(JsonObject obj) => Json = obj;
+    internal MapItem(XElement elem) => Xml = elem;
+
+    internal static XElement? Child(XElement? elem, string name) => elem?.Elements().FirstOrDefault(e => e.Name.LocalName == name);
+    internal static XElement Ensure(XElement elem, string name)
+    {
+        if (Child(elem, name) is { } found) return found;
+        var child = new XElement(elem.Name.Namespace + name);
+        elem.Add(child);
+        return child;
+    }
+
+    static XName XmlName(string name) => name switch {
+        "href" => XName.Get("href", "http://www.w3.org/1999/xlink"), "structureClass" => "structure-class",
+        "mozhiRightTopicCount" => "mozhi-right-topic-count", _ => XName.Get(name)
+    };
+    internal string Attribute(string name) => Json is not null ? Json[name]?.ToString() ?? ""
+        : Xml!.Attribute(XmlName(name))?.Value ?? "";
+
+    internal void SetAttribute(string name, string? value)
+    {
+        if (Json is not null)
+        {
+            if (value is null) Json.Remove(name);
+            else Json[name] = value;
+        }
+        else Xml!.SetAttributeValue(XmlName(name), value);
+    }
+
+    public string Id => Attribute("id");
+    public string Title
+    {
+        get => Json is null ? Child(Xml, "title")?.Value ?? "" : Json["title"]?.ToString() ?? "";
+        set
+        {
+            if (Json is not null) Json["title"] = value;
+            else Ensure(Xml!, "title").Value = value;
+        }
+    }
+
+    internal static string NewId() => Guid.NewGuid().ToString("N");
+    internal static JsonObject Record(string type, string title) =>
+        new() { ["id"] = NewId(), ["class"] = type, ["title"] = title };
+    internal static XElement Record(XNamespace ns, string type, string title) =>
+        new(ns + type, new XAttribute("id", NewId()), new XElement(ns + "title", title));
+}
+
+public sealed class Sheet : MapItem
+{
+    internal Sheet(JsonObject obj) : base(obj) { }
+    internal Sheet(XElement elem) : base(elem) { }
+    public Topic Root => Json is not null
+        ? new Topic(Json["rootTopic"] as JsonObject ?? throw new InvalidDataException("画布缺少中心主题。"))
+        : new Topic(Child(Xml, "topic") ?? throw new InvalidDataException("画布缺少中心主题。"));
+
+    public IEnumerable<TopicRow> Walk(Topic? start = null, int maxDepth = 192)
+    {
+        var todo = new Stack<TopicRow>();
+        todo.Push(new(start ?? Root, null, "root", 0));
+        while (todo.TryPop(out var row))
+        {
+            yield return row;
+            if (row.Depth < maxDepth)
+                foreach (var (group, child) in row.Topic.AllChildren().Reverse())
+                    todo.Push(new(child, row.Topic, group, row.Depth + 1));
+        }
+    }
+
+    public TopicRow Find(string id) => Walk().FirstOrDefault(r => r.Topic.Id == id)
+        ?? throw new InvalidDataException("找不到指定主题。");
+}
+
+public record TopicRow(Topic Topic, Topic? Parent, string Group, int Depth);
+
+public sealed class Topic : MapItem
+{
+    internal Topic(JsonObject obj) : base(obj) { }
+    internal Topic(XElement elem) : base(elem) { }
+    public bool Folded { get => Attribute("branch") == "folded"; set => SetAttribute("branch", value ? "folded" : null); }
+    public string Layout { get => Attribute("structureClass"); set => SetAttribute("structureClass", value); }
+    public int RightCount(int count) => int.TryParse(Attribute("mozhiRightTopicCount"), out var n) ? Math.Clamp(n, 0, count) : (count + 1) / 2;
+    public string Link { get => Attribute("href"); set => SetAttribute("href", string.IsNullOrEmpty(value) ? null : value); }
+    public static string? EmbeddedPath(string? link)
+    {
+        if (link is null || !(link.StartsWith("xap:resources/") || link.StartsWith("xap:attachments/"))) return null;
+        return link[4..];
+    }
+
+    public (string Path, float Width, float Height)? Image
+    {
+        get
+        {
+            string? src, width, height;
+            if (Json is not null)
+            {
+                if (Json["image"] is not JsonObject img) return null;
+                src = img["src"]?.ToString(); width = img["width"]?.ToString(); height = img["height"]?.ToString();
+            }
+            else
+            {
+                if (Child(Xml,"img") is not { } img) return null;
+                string? Attr(string n) => img.Attributes().FirstOrDefault(a=>a.Name.LocalName==n)?.Value;
+                src = Attr("src"); width = Attr("width"); height = Attr("height");
+            }
+            if (EmbeddedPath(src) is not { } path) return null;
+            static float Dimension(string? value,float fallback) =>
+                float.TryParse(value,System.Globalization.CultureInfo.InvariantCulture,out var n) && float.IsFinite(n) && n>0 ? n : fallback;
+            return (path,Dimension(width,180),Dimension(height,120));
+        }
+    }
+    public void ReplaceLink(string value)
+    {
+        if (value == Link) return;
+        if (EmbeddedPath(Link) is not null)
+        {
+            var oldLink = Link;
+            Insert(Path.GetFileName(Uri.UnescapeDataString(oldLink[4..]))).Link = oldLink;
+        }
+        Link = value;
+    }
+
+    public static bool SupportedLink(string value) => value.Length == 0 || (value.StartsWith("xmind:#") && value.Length > 7)
+        || (Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme is "http" or "https" || (uri.IsFile && !uri.IsUnc)));
+
+    public string[] Labels
+    {
+        get => Json is not null
+            ? (Json["labels"] as JsonArray)?.Select(x => x?.ToString() ?? "").ToArray() ?? []
+            : Child(Xml, "labels")?.Elements().Where(x => x.Name.LocalName == "label").Select(x => x.Value).ToArray() ?? [];
+        set
+        {
+            var labels = value.Select(x => x.Trim()).Where(x => x.Length != 0).Distinct().ToArray();
+            if (Labels.SequenceEqual(labels)) return;
+            if (Json is not null)
+            {
+                if (labels.Length == 0) Json.Remove("labels");
+                else Json["labels"] = new JsonArray(labels.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
+            }
+            else
+            {
+                var container = Ensure(Xml!, "labels");
+                container.Elements().Where(x => x.Name.LocalName == "label").Remove();
+                foreach (var label in labels) container.Add(new XElement(Xml!.Name.Namespace + "label", label));
+                if (!container.HasElements) container.Remove();
+            }
+        }
+    }
+
+    public string Notes
+    {
+        get
+        {
+            if (Json is null)
+            {
+                var notes = Child(Xml, "notes");
+                return Child(notes, "plain")?.Value ?? Child(notes, "html")?.Value ?? "";
+            }
+            var data = Json["notes"] as JsonObject;
+            if (data?["plain"]?["content"] is JsonValue plain) return plain.ToString();
+            if (data?["ops"]?["ops"] is JsonArray ops)
+                return string.Concat(ops.OfType<JsonObject>().Select(op => op["insert"] is JsonValue v ? v.ToString() : "")).TrimEnd('\n');
+            if (data?["html"] is JsonObject html && html["content"] is JsonObject body && body["paragraphs"] is JsonArray paragraphs)
+            {
+                static string SpanText(JsonNode? node) => node is JsonObject span
+                    ? span["spans"] is JsonArray children ? string.Concat(children.Select(SpanText)) : span["text"]?.ToString() ?? ""
+                    : "";
+                return string.Join("\n", paragraphs.Select(SpanText));
+            }
+            return "";
+        }
+        set
+        {
+            if (Notes == value) return;
+            if (Json is not null)
+            {
+                var notes = Json["notes"] as JsonObject;
+                if (notes is null) Json["notes"] = notes = new JsonObject();
+                foreach (var key in new[] { "html", "ops", "realHTML", "plain" }) notes.Remove(key);
+                if (value.Length != 0) notes["plain"] = new JsonObject { ["content"] = value };
+                if (notes.Count == 0) Json.Remove("notes");
+            }
+            else
+            {
+                var notes = Ensure(Xml!, "notes");
+                notes.Elements().Where(x => x.Name.LocalName is "html" or "plain").Remove();
+                if (value.Length != 0) Ensure(notes, "plain").Value = value;
+                if (!notes.HasElements) notes.Remove();
+            }
+        }
+    }
+
+    public bool HasRichNotes => Json is not null ? Json["notes"] is JsonObject notes && (notes.ContainsKey("html") || notes.ContainsKey("ops") || notes.ContainsKey("realHTML"))
+        : Child(Child(Xml, "notes"), "html") is not null;
+    public IEnumerable<(string Group, Topic Child)> AllChildren()
+    {
+        if (Json is not null)
+        {
+            if (Json["children"] is JsonObject groups)
+                foreach (var (group, value) in groups)
+                    if (value is JsonArray list)
+                        foreach (var obj in list.OfType<JsonObject>()) yield return (group, new Topic(obj));
+        }
+        else if (Child(Xml, "children") is { } container)
+            foreach (var list in container.Elements().Where(e => e.Name.LocalName == "topics"))
+                foreach (var item in list.Elements().Where(e => e.Name.LocalName == "topic"))
+                    yield return ((string?)list.Attribute("type") ?? "attached", new Topic(item));
+    }
+    public List<Topic> Children(string group = "attached") => AllChildren().Where(x => x.Group == group).Select(x => x.Child).ToList();
+
+    public Topic Insert(string title, Topic? after = null, string group = "attached")
+    {
+        if (Json is not null)
+        {
+            if (Json["children"] is not JsonObject groups) Json["children"] = groups = new JsonObject();
+            if (groups[group] is not JsonArray array) groups[group] = array = new JsonArray();
+            var item = Record("topic", title);
+            int index = after is null ? array.Count : array.IndexOf(after.Json!) + 1;
+            if (group == "attached") UpdateRanges(index, false);
+            array.Insert(index, item);
+            return new Topic(item);
+        }
+        var children = Ensure(Xml!, "children");
+        var list = children.Elements().FirstOrDefault(e => e.Name.LocalName == "topics" && ((string?)e.Attribute("type") ?? "attached") == group);
+        if (list is null) children.Add(list = new XElement(Xml!.Name.Namespace + "topics", new XAttribute("type", group)));
+        var node = Record(Xml!.Name.Namespace, "topic", title);
+        var members = list.Elements().Where(e => e.Name.LocalName == "topic").ToList();
+        if (group == "attached") UpdateRanges(after is null ? members.Count : members.IndexOf(after.Xml!) + 1, false);
+        if (after is null) list.Add(node);
+        else after.Xml!.AddAfterSelf(node);
+        return new Topic(node);
+    }
+
+    internal void Detach()
+    {
+        if (Json?.Parent is JsonArray array) array.Remove(Json);
+        else Xml!.Remove();
+    }
+
+    internal void UpdateRanges(int index, bool deleting)
+    {
+        foreach (var (container, name) in new[] { ("boundaries", "boundary"), ("summaries", "summary") })
+        {
+            var records = Json is not null
+                ? (Json[container] as JsonArray)?.OfType<JsonObject>().Select(x => new MapItem(x)).ToArray()
+                : Child(Xml, container)?.Elements().Where(x => x.Name.LocalName == name).Select(x => new MapItem(x)).ToArray();
+            foreach (var item in records ?? [])
+            {
+                var parts = item.Attribute("range").Trim('(', ')').Split(',');
+                if (parts.Length != 2 || !int.TryParse(parts[0], out int first) || !int.TryParse(parts[1], out int last) || index > last) continue;
+                int delta = deleting ? -1 : 1;
+                if (index < first || (!deleting && index == first)) first += delta;
+                last += delta;
+                if (last >= first) item.SetAttribute("range", $"({first},{last})");
+                else
+                {
+                    var target = item.Attribute("topicId");
+                    if (target == "") target = item.Attribute("topic-id");
+                    if (name == "summary") Children("summary").FirstOrDefault(t => t.Id == target)?.Detach();
+                    if (item.Json?.Parent is JsonArray array) array.Remove(item.Json);
+                    else item.Xml!.Remove();
+                }
+            }
+        }
+    }
+}

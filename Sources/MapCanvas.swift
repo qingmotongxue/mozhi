@@ -31,7 +31,8 @@ protocol MapCanvasDelegate: AnyObject {
     func canvasFloated(_ id: String, to position: CGPoint)
     func canvasCreatedTopic(at position: CGPoint)
     func canvasImportFiles(_ urls: [URL], topic: String?, at position: CGPoint?)
-    func canvasOpenAttachment(_ id: String)
+    func canvasOpenLink(_ id: String)
+    func showTopicInspector(_ kind: TopicInsert, id: String)
     func canvasDragHint(_ hint: String?)
     func canvasZoomChanged(_ zoom: CGFloat)
     func canvasMenu(for id: String) -> NSMenu
@@ -280,6 +281,11 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     func displayedImageFrame(for id: String) -> CGRect? {
         guard let node = scene?.byID[id] else { return nil }
         return node.at(presentationRect(node)).imageRect.map(viewport)
+    }
+
+    func indicatorFrame(_ name: String, for id: String) -> CGRect? {
+        guard let node = scene?.byID[id] else { return nil }
+        return topicIndicators(node.at(presentationRect(node))).first { $0.name == name }?.frame
     }
 
     func foldedBadgeFrame(for id: String) -> CGRect? {
@@ -944,7 +950,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             let rect = presentationRect(node)
             let count = !exportMode && node.folded ? node.childCount : 0
             let badge = count > 0 ? foldedBadgeFrame(for: node, direction: scene.foldDirection(for: node), count: count) : .null
-            let showsTopic = worldRect.intersects(rect), showsBadge = worldRect.intersects(badge)
+            let showsTopic = worldRect.intersects(node.at(rect).occupiedRect), showsBadge = worldRect.intersects(badge)
             guard showsTopic || showsBadge else { continue }
             cg.setAlpha(draggedNodes.contains(node.id) ? 0.27 : 1)
             if showsTopic { drawNode(node.at(rect)) }
@@ -1168,15 +1174,17 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         }
         let titleRect = node.titleRect
         if editingTarget != .topic(node.id) { drawTitle(node, in: titleRect) }
-        if !node.topic.labels.isEmpty {
-            let color = root ? MapColors.rootDetail : MapColors.secondary
+        if !node.labelLayout.chips.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
-            let labels = String(node.topic.labels.joined(separator: " · ").prefix(100))
-            (labels as NSString).draw(in: CGRect(x: titleRect.minX, y: titleRect.maxY + 2,
-                                                  width: rect.maxX - titleRect.minX - 7, height: 12),
-                                      withAttributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: color,
-                                                       .paragraphStyle: paragraph])
+            let attributes: [NSAttributedString.Key: Any] = [.font: MapScene.LabelLayout.font,
+                .foregroundColor: MapColors.ink, .paragraphStyle: paragraph]
+            for chip in node.labelLayout.chips {
+                let frame = node.chipFrame(chip.frame)
+                MapColors.tint[node.color].setFill()
+                NSBezierPath(roundedRect: frame, xRadius: 5, yRadius: 5).fill()
+                (chip.name as NSString).draw(in: frame.insetBy(dx: 5, dy: 1), withAttributes: attributes)
+            }
         }
         let symbolColor = root ? MapColors.rootDetail : MapColors.secondary
         for (name, frame) in topicIndicators(node) {
@@ -1211,7 +1219,12 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func topicIndicators(_ node: MapScene.Node) -> [(name: String, frame: CGRect)] {
-        let link = node.topic.attachmentPath == nil ? "link" : "paperclip"
+        let href = node.topic.link
+        let link: String
+        if node.topic.attachmentPath != nil { link = "paperclip" }
+        else if href.hasPrefix("file:") { link = URL(string: href)?.hasDirectoryPath == true ? "folder" : "doc" }
+        else if href.hasPrefix("xmind:#") { link = "arrow.turn.down.right" }
+        else { link = "link" }
         let symbols = [(!node.topic.markerIDs.isEmpty, "flag"), (!node.topic.link.isEmpty, link),
                        (!node.topic.noteText.isEmpty, "note.text")]
         let right = node.rect.maxX - (node.depth == 0 ? 15 : 20)
@@ -1289,7 +1302,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         switch direction {
         case .right: center = CGPoint(x: rect.maxX + gap + width / 2, y: rect.midY)
         case .left: center = CGPoint(x: rect.minX - gap - width / 2, y: rect.midY)
-        case .down: center = CGPoint(x: rect.midX, y: rect.maxY + gap + height / 2)
+        case .down: center = CGPoint(x: rect.midX, y: node.at(rect).occupiedRect.maxY + gap + height / 2)
         case .up: center = CGPoint(x: rect.midX, y: rect.minY - gap - height / 2)
         }
         return CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
@@ -1389,7 +1402,14 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func local(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
-    private func hit(_ point: CGPoint) -> MapScene.Node? { scene?.nodes.reversed().first { presentationRect($0).contains(point) } }
+    private func hit(_ point: CGPoint) -> MapScene.Node? {
+        scene?.nodes.reversed().first { node in
+            let rect = presentationRect(node)
+            if rect.contains(point) { return true }
+            let local = CGPoint(x: point.x - rect.minX, y: point.y - rect.maxY)
+            return node.labelLayout.chips.contains { $0.frame.contains(local) }
+        }
+    }
 
     private func imageResizeHandle(at point: CGPoint) -> (id: String, corner: ImageCorner, frame: CGRect)? {
         let radius = 8 / zoom
@@ -1554,7 +1574,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
 
     private func invalidateTopic(_ id: String) {
         guard let node = scene?.byID[id] else { return }
-        setNeedsDisplay(viewport(presentationRect(node)).insetBy(dx: -9, dy: -9))
+        setNeedsDisplay(viewport(node.at(presentationRect(node)).occupiedRect).insetBy(dx: -9, dy: -9))
     }
 
     private func setFoldControl(_ control: FoldControl?) {
@@ -1819,13 +1839,20 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
                 start = nil
                 return
             }
-            if !additive, event.clickCount == 1, node.topic.attachmentPath != nil,
-               let clip = topicIndicators(node.at(presentationRect(node))).first(where: { $0.name == "paperclip" }),
-               clip.frame.insetBy(dx: -3 / zoom, dy: -3 / zoom).contains(worldPoint) {
-                delegate?.canvasSelected(node.id)
-                delegate?.canvasOpenAttachment(node.id)
-                start = nil
-                return
+            if !additive, event.clickCount == 1 {
+                let displayed = node.at(presentationRect(node))
+                let chip = displayed.labelLayout.chips.contains { displayed.chipFrame($0.frame).contains(worldPoint) }
+                let indicator = topicIndicators(displayed).first {
+                    $0.name != "flag" && $0.frame.insetBy(dx: -2, dy: -3).contains(worldPoint)
+                }
+                if chip || indicator != nil {
+                    start = nil
+                    delegate?.canvasSelected(node.id)
+                    if chip { delegate?.showTopicInspector(.labels, id: node.id) }
+                    else if indicator?.name == "note.text" { delegate?.showTopicInspector(.note, id: node.id) }
+                    else { delegate?.canvasOpenLink(node.id) }
+                    return
+                }
             }
             if event.clickCount == 1, additive {
                 var toggled = selectedTopics

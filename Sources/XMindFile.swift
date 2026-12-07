@@ -141,8 +141,11 @@ private enum LegacyXMind {
         result["mozhiRightTopicCount"] = attribute(node, "mozhi-right-topic-count").flatMap(Int.init)
         result["href"] = attribute(node, "xlink:href")
         result["branch"] = attribute(node, "branch")
-        if let plain = element(node, "notes").flatMap({ element($0, "plain") })?.stringValue {
-            result["notes"] = ["plain": ["content": plain]]
+        if let elementNotes = element(node, "notes") {
+            var notes: MapObject = [:]
+            if let plain = element(elementNotes, "plain")?.stringValue { notes["plain"] = ["content": plain] }
+            if let html = element(elementNotes, "html") { notes["html"] = ["content": html.xmlString] }
+            if !notes.isEmpty { result["notes"] = notes }
         }
         if let labels = element(node, "labels") {
             result["labels"] = elements(labels, "label").compactMap(\.stringValue)
@@ -189,6 +192,9 @@ private enum LegacyXMind {
     static func write(_ workbook: Workbook, preserving data: Data) throws -> Data {
         let document = try xml(data)
         guard let root = document.rootElement() else { throw MapFileError.invalidWorkbook }
+        if root.namespace(forPrefix: "xlink") == nil {
+            root.addNamespace(XMLNode.namespace(withName: "xlink", stringValue: "http://www.w3.org/1999/xlink") as! XMLNode)
+        }
         if !workbook.embeddedAssets.isEmpty {
             for (name, uri) in [("xhtml", "http://www.w3.org/1999/xhtml"), ("svg", "http://www.w3.org/2000/svg"),
                                 ("xlink", "http://www.w3.org/1999/xlink")] where root.namespaces?.contains(where: { $0.name == name }) != true {
@@ -302,9 +308,16 @@ private enum LegacyXMind {
 
         let existingNotes = element(node, "notes")
         let plain = existingNotes.flatMap { element($0, "plain") }?.stringValue ?? ""
-        if plain != topic.noteText {
+        let html = existingNotes.flatMap { element($0, "html") }
+        let record = topic["notes"] as? MapObject
+        let rich = (record?["html"] as? MapObject)?["content"]
+        let replaceHTML = rich as? String != html?.xmlString || record?["ops"] != nil || rich is MapObject
+        if plain != topic.noteText || replaceHTML {
             let notes = existingNotes ?? append(node, "notes")
-            element(notes, "html")?.detach()
+            if replaceHTML {
+                html?.detach()
+                if rich != nil || record?["ops"] != nil { notes.addChild(TopicNotes.legacyHTML(topic)) }
+            }
             if topic.noteText.isEmpty { element(notes, "plain")?.detach() }
             else { setText(notes, "plain", topic.noteText) }
         }

@@ -385,75 +385,6 @@ final class OutlineTopicCell: NSTableCellView {
     }
 }
 
-final class TopicInfoFields: EditorPlane {
-    static let panelHeight: CGFloat = 168
-    let note = NSTextView()
-    let labels = NSTextField()
-    let link = NSTextField()
-    let apply = EditorButton("应用", help: "应用主题资料", primary: true)
-    let cancel = EditorButton("取消", help: "取消编辑主题资料")
-    private let title: NSTextField
-    private let divider = EditorPlane(color: MapColors.line)
-    private let noteLabel = editorLabel("备注", size: 11, weight: .semibold)
-    private let labelsLabel = editorLabel("标签", size: 11, weight: .semibold)
-    private let linkLabel = editorLabel("链接", size: 11, weight: .semibold)
-    private let noteScroll = NSScrollView()
-
-    init(topic: MapObject) {
-        title = editorLabel(topic.displayTitle, size: 14, weight: .semibold)
-        super.init(color: MapColors.chrome)
-        noteScroll.hasVerticalScroller = true
-        noteScroll.borderType = .bezelBorder
-        noteScroll.documentView = note
-        note.isRichText = false
-        note.allowsUndo = true
-        note.isVerticallyResizable = true
-        note.isHorizontallyResizable = false
-        note.textContainer?.widthTracksTextView = true
-        note.autoresizingMask = [.width]
-        note.font = .systemFont(ofSize: 12)
-        note.backgroundColor = MapColors.control
-        note.textColor = MapColors.ink
-        note.textContainerInset = CGSize(width: 5, height: 6)
-        note.setAccessibilityLabel("备注")
-        note.isAutomaticQuoteSubstitutionEnabled = false
-        note.string = topic.noteText
-        labels.placeholderString = "用逗号或顿号分隔"
-        labels.setAccessibilityLabel("标签")
-        labels.stringValue = topic.labels.joined(separator: "、")
-        link.placeholderString = "https://"
-        link.setAccessibilityLabel("链接")
-        link.stringValue = topic.link
-        for field in [labels, link] {
-            field.font = .systemFont(ofSize: 12)
-            field.isBezeled = true
-            field.bezelStyle = .roundedBezel
-        }
-        [divider, title, noteLabel, noteScroll, labelsLabel, labels, linkLabel, link, cancel, apply]
-            .forEach { addSubview($0) }
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func layout() {
-        super.layout()
-        let width = bounds.width
-        let left = floor((width - 60) * 0.56)
-        let rightX = left + 40, right = width - rightX - 20
-        divider.frame = CGRect(x: 0, y: 0, width: width, height: 1)
-        title.frame = CGRect(x: 20, y: 14, width: max(0, width - 174), height: 21)
-        cancel.frame = CGRect(x: width - 148, y: 8, width: 60, height: 28)
-        apply.frame = CGRect(x: width - 80, y: 8, width: 60, height: 28)
-        noteLabel.frame = CGRect(x: 20, y: 45, width: left, height: 15)
-        noteScroll.frame = CGRect(x: 20, y: 64, width: left, height: bounds.height - 80)
-        note.frame.size.width = noteScroll.contentSize.width
-        labelsLabel.frame = CGRect(x: rightX, y: 45, width: right, height: 15)
-        labels.frame = CGRect(x: rightX, y: 64, width: right, height: 25)
-        linkLabel.frame = CGRect(x: rightX, y: 103, width: right, height: 15)
-        link.frame = CGRect(x: rightX, y: 122, width: right, height: 25)
-    }
-}
-
 private final class SheetTabScrollView: NSScrollView {
     override func scrollWheel(with event: NSEvent) {
         guard let documentView, documentView.frame.width > contentView.bounds.width,
@@ -520,10 +451,10 @@ final class EditorSurface: EditorPlane {
     private var selectedTabIndex: Int?
     private var renamingTabIndex: Int?
     private var revealTabOnLayout = false
-    var topicInfoFields: TopicInfoFields? {
+    var topicInspector: TopicInspector? {
         didSet {
             oldValue?.removeFromSuperview()
-            if let topicInfoFields { addSubview(topicInfoFields) }
+            if let topicInspector { addSubview(topicInspector) }
             needsLayout = true
         }
     }
@@ -752,8 +683,7 @@ final class EditorSurface: EditorPlane {
         super.layout()
         let w = bounds.width, h = bounds.height
         let toolHeight: CGFloat = 42, footHeight: CGFloat = 42
-        let infoHeight = topicInfoFields == nil ? 0 : TopicInfoFields.panelHeight
-        let body = max(0, h - toolHeight - footHeight - infoHeight)
+        let body = max(0, h - toolHeight - footHeight)
         let left: CGFloat = outlineVisible ? 219 : 0
         toolbar.frame = CGRect(x: 0, y: 0, width: w, height: toolHeight)
         footer.frame = CGRect(x: 0, y: h - footHeight, width: w, height: footHeight)
@@ -765,13 +695,30 @@ final class EditorSurface: EditorPlane {
         canvas.frame = CGRect(x: left, y: toolHeight, width: max(0, w - left), height: body)
         sideRule.isHidden = !outlineVisible || (isOutlineMode && !showsRecents)
         sideRule.frame = CGRect(x: left - 1, y: toolHeight, width: 1, height: body)
-        topicInfoFields?.frame = CGRect(x: 0, y: toolHeight + body, width: w, height: infoHeight)
+
 
         layoutToolbar(width: w)
         layoutClipboardFeedback()
         layoutOutline(width: w, height: body, sidebarWidth: left)
 
         layoutFooter(width: w, height: footHeight)
+        layoutTopicInspector()
+    }
+
+    private func layoutTopicInspector() {
+        guard let panel = topicInspector else { return }
+        let area = (isOutlineMode ? sidebar.frame : canvas.frame).insetBy(dx: 8, dy: 8)
+        let anchor: CGRect
+        if !isOutlineMode, let node = canvas.scene?.byID[panel.topicID] {
+            anchor = convert(canvas.viewport(node.occupiedRect), from: canvas)
+        } else if isOutlineMode, outline.selectedRow >= 0 {
+            anchor = convert(outline.rect(ofRow: outline.selectedRow), from: outline)
+        } else { anchor = CGRect(x: area.midX, y: area.minY, width: 0, height: 0) }
+        let size = CGSize(width: min(area.width, panel.preferredSize.width), height: min(area.height, panel.preferredSize.height))
+        let below = anchor.maxY + 7
+        let y = below + size.height <= area.maxY ? below : anchor.minY - 7 - size.height
+        panel.frame = CGRect(x: min(max(area.minX, anchor.midX - size.width / 2), area.maxX - size.width),
+                             y: min(max(area.minY, y), area.maxY - size.height), width: size.width, height: size.height)
     }
 
     private func layoutFooter(width w: CGFloat, height: CGFloat) {

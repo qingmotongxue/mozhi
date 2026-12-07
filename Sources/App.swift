@@ -147,6 +147,8 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
         command("删除主题", #selector(EditorController.deleteTopic), to: topic)
 
         let insert = addMenu("插入", to: bar)
+        TopicInsert.addItems(to: insert, target: self, action: #selector(insertTopicDetail(_:)))
+        insert.addItem(.separator())
         command("图片…", #selector(EditorController.insertImages), to: insert)
         command("文件…", #selector(EditorController.insertFiles), to: insert)
 
@@ -243,7 +245,10 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
         _ = currentEditor?.perform(NSSelectorFromString(name))
     }
 
+    @objc private func insertTopicDetail(_ sender: NSMenuItem) { currentEditor?.insertTopicDetail(sender) }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(insertTopicDetail(_:)) { return currentEditor != nil }
         if menuItem.action == #selector(dispatch(_:)) {
             if menuItem.representedObject as? String == NSStringFromSelector(#selector(EditorController.findTopic)) {
                 let inRecents = currentEditor?.surface.showsRecents == true

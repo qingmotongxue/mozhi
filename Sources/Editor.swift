@@ -264,6 +264,10 @@ final class MindDocument: NSDocument {
 
 private final class EditorWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
+        if [.leftMouseDown, .rightMouseDown].contains(event.type), attachedSheet == nil,
+           let editor = windowController as? EditorController, let inspector = editor.surface.topicInspector,
+           !inspector.bounds.contains(inspector.convert(event.locationInWindow, from: nil)),
+           !editor.finishTopicInspector(accept: true, implicit: true) { return }
         if event.type == .leftMouseDown, event.clickCount == 2, attachedSheet == nil,
            let surface = contentView as? EditorSurface,
            surface.isBlankToolbar(at: event.locationInWindow),
@@ -294,6 +298,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
 
     private weak var model: MindDocument?
+    private let openExternalURL: (URL) -> Bool
     let surface = EditorSurface()
     private var sheetID = ""
     private var selectedID = ""
@@ -312,17 +317,18 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     private var recentAfterNaming: URL?
     private var outlineDraft: (id: String, field: NSTextField, original: String)?
     private var tabDraftID: String?
-    private var topicInfoTarget: (topic: String, sheet: String)?
 
     var sheetIndex: Int { model?.workbook.sheets.firstIndex { $0.id == sheetID } ?? 0 }
     var activeTopicID: String { selectedID }
     var activeTopicIDs: Set<String> { selectedIDs }
     var hasPendingManualEdit: Bool {
-        surface.canvas.isEditing || outlineDraft != nil || tabDraftID != nil || topicInfoTarget != nil
+        surface.canvas.isEditing || outlineDraft != nil || tabDraftID != nil || surface.topicInspector != nil
             || !surface.documentNameField.isHidden || renamingFile || window?.attachedSheet != nil
     }
 
-    init(model: MindDocument, reusing existingWindow: NSWindow? = nil) {
+    init(model: MindDocument, reusing existingWindow: NSWindow? = nil,
+         openExternalURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
+        self.openExternalURL = openExternalURL
         self.model = model
         let frame = CGRect(x: 0, y: 0, width: 1120, height: 700)
         let window = existingWindow ?? EditorWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -668,14 +674,6 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             }
             return true
         }
-        if let info = surface.topicInfoFields, control === info.labels || control === info.link {
-            switch selector {
-            case #selector(NSResponder.insertNewline(_:)): applyTopicInfo()
-            case #selector(NSResponder.cancelOperation(_:)): cancelTopicInfo()
-            default: return false
-            }
-            return true
-        }
         guard control == surface.search else { return false }
         if selector == #selector(NSResponder.insertNewline(_:)) {
             if let first = entries.first {
@@ -898,6 +896,8 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
 
     @objc private func showInsertMenu() {
         let menu = NSMenu()
+        TopicInsert.addItems(to: menu, target: self, action: #selector(insertTopicDetail(_:)))
+        menu.addItem(.separator())
         menu.addItem(actionItem("插入图片…", #selector(insertImages)))
         menu.addItem(actionItem("插入文件…", #selector(insertFiles)))
         menu.popUp(positioning: nil, at: CGPoint(x: 0, y: surface.insertContent.bounds.maxY + 3), in: surface.insertContent)
@@ -1005,6 +1005,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
     }
 
     func canvasZoomChanged(_ zoom: CGFloat) {
+        if surface.topicInspector != nil { surface.needsLayout = true }
         surface.zoomLabel.stringValue = "\(Int((zoom * 100).rounded()))%"
         updateStatus()
     }
@@ -1022,13 +1023,15 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         menu.addItem(actionItem("添加关联线", #selector(startRelationship)))
         if let model {
             if let topic = model.workbook.topic(id, in: sheetIndex) {
-                let info = actionItem("编辑备注、标签与链接", #selector(editTopicInfo(_:)))
-                info.representedObject = id
-                menu.addItem(info)
-                if openableLink(topic.link) {
+                menu.addItem(.separator())
+                TopicInsert.addItems(to: menu, target: self, action: #selector(insertTopicDetail(_:)), topicID: id)
+                if TopicLink.canOpen(topic.link) {
                     let link = actionItem("打开链接", #selector(openLink(_:)))
                     link.representedObject = id
                     menu.addItem(link)
+                    let remove = actionItem("移除链接", #selector(removeTopicLink(_:)))
+                    remove.representedObject = id
+                    menu.addItem(remove)
                 } else if topic.attachmentPath != nil {
                     for (title, selector) in [("打开附件", #selector(openAttachment(_:))), ("导出附件…", #selector(exportAttachment(_:)))] {
                         let attachment = actionItem(title, selector)
@@ -1230,74 +1233,89 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         surface.canvas.finishEditing()
         finishOutlineTitle(accept: true)
         finishTabName(accept: true, restoreFocus: false)
-        finishTopicInfo(accept: true, restoreFocus: false)
+        _ = finishTopicInspector(accept: true, implicit: true)
         finishFileName(accept: true, focusCanvas: false)
         window?.makeFirstResponder(surface.editingSurface)
     }
 
-    @objc private func editTopicInfo(_ sender: NSMenuItem) {
-        commitPending()
-        guard let id = sender.representedObject as? String, let topic = model?.workbook.topic(id, in: sheetIndex) else { return }
-        let fields = TopicInfoFields(topic: topic)
-        fields.apply.target = self
-        fields.apply.action = #selector(applyTopicInfo)
-        fields.cancel.target = self
-        fields.cancel.action = #selector(cancelTopicInfo)
-        fields.note.delegate = self
-        fields.labels.delegate = self
-        fields.link.delegate = self
-        topicInfoTarget = (id, sheetID)
-        surface.topicInfoFields = fields
-        surface.layoutSubtreeIfNeeded()
-        window?.makeFirstResponder(fields.note)
+    @objc func insertTopicDetail(_ sender: NSMenuItem) {
+        guard let kind = TopicInsert(rawValue: sender.tag), let model else { return }
+        let id = sender.representedObject as? String ?? (selectedID.isEmpty ? model.workbook.sheets[sheetIndex].root.id : selectedID)
+        showTopicInspector(kind, id: id)
     }
 
-    @objc private func applyTopicInfo() { finishTopicInfo(accept: true) }
-    @objc private func cancelTopicInfo() { finishTopicInfo(accept: false) }
+    func showTopicInspector(_ kind: TopicInsert, id: String) {
+        guard let model, let window, window.attachedSheet == nil,
+              finishTopicInspector(accept: true, implicit: true) else { return }
+        commitPending()
+        guard let topic = model.workbook.topic(id, in: sheetIndex) else { return }
+        selectFromOutline(id)
+        if kind == .file || kind == .folder {
+            let targetSheet = sheetID
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = kind == .folder
+            panel.canChooseFiles = kind == .file
+            panel.allowsMultipleSelection = false
+            panel.prompt = "添加链接"
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK, let url = panel.url else { return }
+                let file = URL(fileURLWithPath: url.path, isDirectory: kind == .folder)
+                self?.setTopicLink(file.absoluteString, topic: id, sheet: targetSheet)
+            }
+            return
+        }
+        let inspector = TopicInspector(kind: kind, topic: topic, sheetID: sheetID, workbook: model.workbook)
+        inspector.note.openLink = openExternalURL
+        inspector.onFinish = { [weak self] accept in _ = self?.finishTopicInspector(accept: accept) }
+        surface.topicInspector = inspector
+        surface.layoutSubtreeIfNeeded()
+        inspector.focus()
+    }
 
-    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        guard textView === surface.topicInfoFields?.note, !textView.hasMarkedText(),
-              commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
-        cancelTopicInfo()
+    @discardableResult
+    func finishTopicInspector(accept: Bool, implicit: Bool = false) -> Bool {
+        guard let panel = surface.topicInspector else { return true }
+        // A topic search has no pending change until a destination is selected.
+        let saving = accept && !(implicit && panel.kind == .topic && panel.href == nil)
+        if saving && !panel.validate() { return false }
+        if saving && panel.note.hasMarkedText() { panel.note.unmarkText() }
+        let href = panel.href
+        let labels = panel.kind == .labels ? panel.labels : []
+        surface.topicInspector = nil
+        window?.makeFirstResponder(surface.editingSurface)
+        guard saving, let model, let index = model.workbook.sheets.firstIndex(where: { $0.id == panel.sheetID }),
+              let old = model.workbook.topic(panel.topicID, in: index) else { return true }
+        switch panel.kind {
+        case .note where panel.noteChanged:
+            let notes = TopicNotes.record(panel.note.attributedString(), previous: old["notes"] as? MapObject)
+            model.change("编辑笔记") { book in
+                book.edit(panel.topicID, in: index) { $0["notes"] = notes }
+                return true
+            }
+        case .labels where labels != old.labels:
+            model.change("编辑标签") { book in
+                book.edit(panel.topicID, in: index) { $0["labels"] = labels.isEmpty ? nil : labels }
+                return true
+            }
+        case .web, .topic:
+            if let href { setTopicLink(href, topic: panel.topicID, sheet: panel.sheetID) }
+        default: break
+        }
         return true
     }
 
-    private func finishTopicInfo(accept: Bool, restoreFocus: Bool = true) {
-        guard let fields = surface.topicInfoFields, let target = topicInfoTarget else { return }
-        let labels = fields.labels.currentEditor()?.string ?? fields.labels.stringValue
-        let link = fields.link.currentEditor()?.string ?? fields.link.stringValue
-        topicInfoTarget = nil
-        if restoreFocus { window?.makeFirstResponder(surface.editingSurface) }
-        surface.topicInfoFields = nil
-        surface.layoutSubtreeIfNeeded()
-        if accept, let index = model?.workbook.sheets.firstIndex(where: { $0.id == target.sheet }) {
-            updateTopicInfo(target.topic, sheet: index, note: fields.note.string, labelsText: labels, linkText: link)
+    func setTopicLink(_ href: String, topic id: String, sheet: String) {
+        guard let model, let index = model.workbook.sheets.firstIndex(where: { $0.id == sheet }),
+              let topic = model.workbook.topic(id, in: index), topic.link != href else { return }
+        model.change(href.isEmpty ? "移除链接" : "设置主题链接") { book in
+            let changed = book.setLink(href, on: id, in: index)
+            if !changed { selectionTip = "主题层级已满，无法为原附件保留子主题"; updateStatus() }
+            return changed
         }
     }
 
-    func updateTopicInfo(_ id: String, sheet index: Int, note: String, labelsText: String, linkText: String) {
-        let labels = labelsText.split(whereSeparator: { "、，,\n".contains($0) }).map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        }.filter { !$0.isEmpty }
-        let link = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
-        model?.change("编辑备注、标签与链接") { workbook in
-            guard let previous = workbook.topic(id, in: index),
-                  note != previous.noteText || labels != previous.labels || link != previous.link else { return false }
-            workbook.edit(id, in: index) { topic in
-                if note != previous.noteText {
-                    topic.setPlainNotes(note)
-                }
-                if labels != previous.labels { topic["labels"] = labels.isEmpty ? nil : labels }
-                if link != previous.link { topic["href"] = link.isEmpty ? nil : link }
-            }
-            return true
-        }
-    }
-
-    private func openableLink(_ link: String) -> Bool {
-        if link.hasPrefix("xmind:#") { return true }
-        guard let url = URL(string: link) else { return false }
-        return ["https", "http"].contains(url.scheme?.lowercased() ?? "") && url.host != nil
+    @objc private func removeTopicLink(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { setTopicLink("", topic: id, sheet: sheetID) }
     }
 
     func canvasConnect(from source: String, to target: String) {
@@ -1594,15 +1612,26 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         surface.search.selectText(nil)
     }
     @objc private func openLink(_ sender: NSMenuItem) {
-        guard let model, let topicID = sender.representedObject as? String,
-              let topic = model.workbook.topic(topicID, in: sheetIndex), openableLink(topic.link) else { return }
+        if let id = sender.representedObject as? String { canvasOpenLink(id) }
+    }
+
+    func canvasOpenLink(_ topicID: String) {
+        guard let model, let topic = model.workbook.topic(topicID, in: sheetIndex) else { return }
+        if topic.attachmentPath != nil { canvasOpenAttachment(topicID); return }
+        guard TopicLink.canOpen(topic.link) else { return }
         if topic.link.hasPrefix("xmind:#") {
             let id = String(topic.link.dropFirst(7))
-            if let index = model.workbook.sheets.indices.first(where: { model.workbook.path(to: id, in: $0) != nil }) {
+            let index = model.workbook.path(to: id, in: sheetIndex) != nil ? sheetIndex :
+                model.workbook.sheets.indices.first { model.workbook.path(to: id, in: $0) != nil }
+            if let index {
                 switchSheet(to: model.workbook.sheets[index].id)
                 selectFromOutline(id)
-            } else { NSSound.beep() }
-        } else if let url = URL(string: topic.link) { NSWorkspace.shared.open(url) }
+            } else { selectionTip = "链接的主题已不存在"; updateStatus() }
+        } else if let url = URL(string: topic.link) {
+            if url.isFileURL, !FileManager.default.fileExists(atPath: url.path) {
+                selectionTip = "找不到链接的文件或文件夹"; updateStatus()
+            } else if !openExternalURL(url) { selectionTip = "无法打开此链接"; updateStatus() }
+        }
     }
 
     @objc private func openAttachment(_ sender: NSMenuItem) {

@@ -1,0 +1,379 @@
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using Mozhi.Core;
+
+namespace Mozhi.Windows;
+
+internal sealed class InlineTitle : TextBox
+{
+    public bool Composing { get; private set; }
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == 0x10D) Composing = true;
+        base.WndProc(ref message);
+        if (message.Msg == 0x10E) Composing = false;
+    }
+}
+
+internal sealed class MapCanvas : Control
+{
+    sealed class Box(Topic topic, int level, int color)
+    {
+        public readonly Topic Topic = topic;
+        public readonly int Level = level, Color = color;
+        public readonly List<Box> Children = [];
+        public string Title = "", Labels = "";
+        public float Width, Height, TitleHeight, Span;
+        public (string Path, float Width, float Height)? Image;
+        public int Hidden, Side = 1;
+        public RectangleF Bounds;
+    }
+
+    static readonly Color Paper = Color.FromArgb(251,250,245), Ink = Color.FromArgb(30,54,45), Green = Color.FromArgb(33,103,77);
+    static readonly Color[] Branch = [Color.FromArgb(106,154,130), Color.FromArgb(112,150,188), Color.FromArgb(160,166,111), Color.FromArgb(190,145,110), Color.FromArgb(161,135,175)];
+    readonly Font rootFont = new("Microsoft YaHei UI", 21, FontStyle.Bold, GraphicsUnit.Pixel);
+    readonly Font branchFont = new("Microsoft YaHei UI", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+    readonly Font leafFont = new("Microsoft YaHei UI", 14, GraphicsUnit.Pixel);
+    readonly Font smallFont = new("Microsoft YaHei UI", 11, GraphicsUnit.Pixel);
+    readonly StringFormat centered = new() { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+    readonly Dictionary<string,Box> boxes = [];
+    readonly List<(Box Parent, Box Child)> lines = [];
+    MapDocument? document;
+    readonly Dictionary<string, Bitmap?> pictures = [];
+    readonly Queue<string> pictureOrder = [];
+    Sheet? sheet;
+    string selected = "";
+    Box? root;
+    float zoom = 1;
+    PointF pan;
+    Point last, pressAt;
+    bool dragged, panDown, invalidScene = true;
+    InlineTitle? editor;
+    string? editingId;
+    string draft = "";
+
+    public event Action<string>? Selected;
+    public event Action<string, string>? Renamed;
+    public event Action<string>? FoldRequested;
+    public event Action? ZoomChanged;
+    public float Zoom => zoom;
+    float ScaleFactor => DeviceDpi / 96f * zoom;
+    PointF Center => new(ClientSize.Width / 2f + pan.X, ClientSize.Height / 2f + pan.Y);
+    PointF World(PointF p) => new((p.X - Center.X) / ScaleFactor, (p.Y - Center.Y) / ScaleFactor);
+    PointF ScreenPoint(PointF p) => new(Center.X + p.X * ScaleFactor, Center.Y + p.Y * ScaleFactor);
+
+    public MapCanvas()
+    {
+        Dock = DockStyle.Fill;
+        BackColor = Paper;
+        TabStop = true;
+        DoubleBuffered = true;
+        SetStyle(ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        AccessibleName = "思维导图画布";
+    }
+
+    public void Display(MapDocument doc, Sheet value, string selectedId, bool reset)
+    {
+        if (document != doc) { ClearPictures(); document = doc; }
+        sheet = value; selected = selectedId; invalidScene = true;
+        if (reset) { zoom = 1; pan = PointF.Empty; ZoomChanged?.Invoke(); }
+        Invalidate();
+    }
+
+    public void SelectTopic(string id, bool center = false)
+    {
+        selected = id;
+        if (center && IsHandleCreated)
+        {
+            using var g = CreateGraphics();
+            LayoutIfNeeded(g);
+            if (boxes.TryGetValue(id, out var b)) pan = new(-MidX(b) * ScaleFactor, -MidY(b) * ScaleFactor);
+        }
+        Invalidate();
+    }
+
+    static float MidX(Box b) => b.Bounds.Left + b.Width / 2;
+    static float MidY(Box b) => b.Bounds.Top + b.Height / 2;
+    Font Face(int level) => level switch { 0 => rootFont, 1 => branchFont, _ => leafFont };
+    Box Measure(Graphics g, Topic t, int level, int color)
+    {
+        var b = new Box(t, level, color);
+        boxes.Add(t.Id, b);
+        b.Title = editingId == t.Id ? draft : t.Title;
+        if (b.Title.Length == 0) b.Title = editingId == t.Id ? " " : "未命名主题";
+        b.Labels = string.Join("  ·  ", t.Labels);
+        float maxWidth = level == 0 ? 330 : 245;
+        var font = Face(level);
+        var text = g.MeasureString(b.Title, font, new SizeF(maxWidth, 1_000_000), centered);
+        b.TitleHeight = (float)Math.Ceiling(text.Height) + 2;
+        var labels = b.Labels == "" ? SizeF.Empty : g.MeasureString(b.Labels, smallFont, new SizeF(maxWidth, 1_000_000), centered);
+        b.Width = Math.Max(level == 0 ? 144 : 78, (float)Math.Ceiling(Math.Max(text.Width, labels.Width)) + 28);
+        b.Height = Math.Max(level == 0 ? 55 : 34, b.TitleHeight + (labels.IsEmpty ? 0 : labels.Height + 3) + 15);
+        if (t.Image is { } image)
+        {
+            float scale = Math.Min(1, Math.Min(350 / image.Width, 240 / image.Height));
+            b.Image = (image.Path, Math.Max(1,image.Width*scale), Math.Max(1,image.Height*scale));
+            b.Width = Math.Max(b.Width,b.Image.Value.Width+22);
+            b.Height += b.Image.Value.Height+6;
+        }
+        var children = t.AllChildren().ToList();
+        if (t.Folded) b.Hidden = children.Count;
+        else
+            for (int i = 0; i < children.Count; i++)
+                b.Children.Add(Measure(g, children[i].Child, level + 1, level == 0 ? i % Branch.Length : color));
+        b.Span = Math.Max(b.Height, Span(b.Children));
+        return b;
+    }
+
+    static float Span(List<Box> children) => children.Sum(c => c.Span) + Math.Max(0, children.Count - 1) * 15;
+    void Place(Box parent, List<Box> children, int side)
+    {
+        float top = MidY(parent) - Span(children) / 2;
+        foreach (var child in children)
+        {
+            float x = side > 0 ? parent.Bounds.Right + 64 : parent.Bounds.Left - 64 - child.Width;
+            child.Side = side;
+            child.Bounds = new RectangleF(x, top + (child.Span - child.Height) / 2, child.Width, child.Height);
+            lines.Add((parent, child));
+            Place(child, child.Children, side);
+            top += child.Span + 15;
+        }
+    }
+
+    void LayoutIfNeeded(Graphics g)
+    {
+        if (!invalidScene || sheet is null) return;
+        boxes.Clear(); lines.Clear();
+        root = Measure(g, sheet.Root, 0, 0);
+        root.Bounds = new(-root.Width / 2, -root.Height / 2, root.Width, root.Height);
+        int right = root.Topic.Layout switch {
+            "org.xmind.ui.logic.left" => 0, "org.xmind.ui.logic.right" => root.Children.Count,
+            _ => root.Topic.RightCount(root.Children.Count) };
+        Place(root, root.Children.GetRange(0, right), 1);
+        Place(root, root.Children.GetRange(right, root.Children.Count - right), -1);
+        invalidScene = false;
+    }
+
+    static GraphicsPath Rounded(RectangleF r, float radius)
+    {
+        float d = Math.Min(2 * radius, Math.Min(r.Width, r.Height));
+        GraphicsPath path = new();
+        path.AddArc(r.X, r.Y, d, d, 180, 90); path.AddArc(r.Right-d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right-d, r.Bottom-d, d, d, 0, 90); path.AddArc(r.X, r.Bottom-d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+    static Color Tint(Color c, float mix) => Color.FromArgb((int)(255 + (c.R-255)*mix), (int)(255 + (c.G-255)*mix), (int)(255 + (c.B-255)*mix));
+
+    void ClearPictures()
+    {
+        foreach (var picture in pictures.Values) picture?.Dispose();
+        pictures.Clear(); pictureOrder.Clear();
+    }
+    Bitmap? Picture(string path)
+    {
+        if (pictures.TryGetValue(path, out var cached)) return cached;
+        Bitmap? preview = null;
+        try
+        {
+            if (document?.ReadAsset(path, 16 * 1024 * 1024) is { } data)
+            {
+                using var stream = new MemoryStream(data, false);
+                using var image = Image.FromStream(stream);
+                if ((long)image.Width * image.Height <= 50_000_000)
+                {
+                    float scale = Math.Min(1, 640f / Math.Max(image.Width,image.Height));
+                    preview = new Bitmap(image,Math.Max(1,(int)(image.Width*scale)),Math.Max(1,(int)(image.Height*scale)));
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException) { }
+        if (pictureOrder.Count >= 32) { var oldest = pictureOrder.Dequeue(); pictures[oldest]?.Dispose(); pictures.Remove(oldest); }
+        pictures[path] = preview; pictureOrder.Enqueue(path);
+        return preview;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        LayoutIfNeeded(g);
+        if (root is null) return;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        var center = Center;
+        g.TranslateTransform(center.X, center.Y); g.ScaleTransform(ScaleFactor, ScaleFactor);
+        var view = new RectangleF(World(Point.Empty), new SizeF(Width / ScaleFactor, Height / ScaleFactor));
+        foreach (var (p, c) in lines)
+        {
+            if (!RectangleF.Union(p.Bounds,c.Bounds).IntersectsWith(view)) continue;
+            float start = c.Side > 0 ? p.Bounds.Right : p.Bounds.Left, end = c.Side > 0 ? c.Bounds.Left : c.Bounds.Right, mid = (start+end)/2;
+            using var pen = new Pen(Branch[c.Color], p.Level == 0 ? 2.1f : 1.5f);
+            g.DrawBezier(pen, start, MidY(p), mid, MidY(p), mid, MidY(c), end, MidY(c));
+        }
+        foreach (var b in boxes.Values)
+        {
+            var fr = RectangleF.Inflate(b.Bounds, 32, 4);
+            if (!fr.IntersectsWith(view)) continue;
+            var accent = Branch[b.Color];
+            using var fill = new SolidBrush(b.Level == 0 ? Color.FromArgb(35,73,59) : b.Level == 1 ? Tint(accent,.17f) : Color.White);
+            using var border = new Pen(b.Level == 0 ? fill.Color : Tint(accent,.62f), 1);
+            using var path = Rounded(b.Bounds, b.Level == 0 ? 13 : 8);
+            g.FillPath(fill,path); g.DrawPath(border,path);
+            if (b.Topic.Id == selected)
+            {
+                using var selection = new Pen(Green, 1.6f);
+                using var outline = Rounded(RectangleF.Inflate(b.Bounds, 3, 3), 10);
+                g.DrawPath(selection, outline);
+            }
+            using var ink = new SolidBrush(b.Level == 0 ? Color.White : Ink);
+            float contentTop = b.Bounds.Top;
+            if (b.Image is { } image)
+            {
+                var area = new RectangleF(MidX(b)-image.Width/2,contentTop+7,image.Width,image.Height);
+                if (Picture(image.Path) is { } picture)
+                {
+                    float scale = Math.Min(area.Width/picture.Width,area.Height/picture.Height);
+                    float w = picture.Width*scale, h = picture.Height*scale;
+                    g.DrawImage(picture,area.X+(area.Width-w)/2,area.Y+(area.Height-h)/2,w,h);
+                }
+                else g.DrawString("图片", smallFont, ink, area, centered);
+                contentTop += image.Height+6;
+            }
+            float textY = b.Labels.Length == 0 ? (contentTop+b.Bounds.Bottom-b.TitleHeight)/2 : contentTop+7;
+            if (editingId != b.Topic.Id)
+                g.DrawString(b.Title, Face(b.Level), ink, new RectangleF(b.Bounds.Left+9, textY, b.Width-18, b.TitleHeight), centered);
+            if (b.Labels.Length != 0)
+                g.DrawString(b.Labels, smallFont, ink, new RectangleF(b.Bounds.Left+8, textY+b.TitleHeight, b.Width-16, b.Bounds.Bottom-textY-b.TitleHeight-3), centered);
+            if (b.Hidden > 0)
+            {
+                var badge = Badge(b);
+                using var badgeBg = new SolidBrush(Paper);
+                g.FillEllipse(badgeBg, badge); g.DrawEllipse(border, badge);
+                using var badgeText = new SolidBrush(Ink);
+                g.DrawString(b.Hidden.ToString(), smallFont, badgeText, badge, centered);
+            }
+        }
+    }
+
+    static RectangleF Badge(Box b)
+    {
+        float w = Math.Max(20, b.Hidden.ToString().Length*8+8);
+        return new(b.Side > 0 ? b.Bounds.Right+3 : b.Bounds.Left-3-w, MidY(b)-10, w, 20);
+    }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus(); FinishTitle(true);
+        if (e.Button is MouseButtons.Right or MouseButtons.Middle)
+        { panDown = true; Capture = true; dragged = false; pressAt = last = e.Location; return; }
+        if (e.Button != MouseButtons.Left) return;
+        var p = World(e.Location);
+        foreach (var b in boxes.Values)
+        {
+            if (b.Hidden > 0 && Badge(b).Contains(p)) { FoldRequested?.Invoke(b.Topic.Id); return; }
+            if (!b.Bounds.Contains(p)) continue;
+            Selected?.Invoke(b.Topic.Id);
+            if (e.Clicks == 2) BeginRename();
+            return;
+        }
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!panDown) return;
+        dragged |= Math.Abs(e.X-pressAt.X)+Math.Abs(e.Y-pressAt.Y)>4;
+        if (!dragged) return;
+        pan.X += e.X-last.X; pan.Y += e.Y-last.Y;
+        last = e.Location; Cursor = Cursors.Hand; Invalidate();
+    }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!panDown) return;
+        panDown = false; Capture = false; Cursor = Cursors.Default;
+    }
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        FinishTitle(true);
+        if ((ModifierKeys & Keys.Control) != 0) { ChangeZoom(MathF.Pow(1.12f, e.Delta / 120f), e.Location); return; }
+        var distance = e.Delta / 120f * 60 * DeviceDpi / 96;
+        if ((ModifierKeys & Keys.Shift) != 0) pan.X += distance;
+        else pan.Y += distance;
+        Invalidate();
+    }
+    public void ChangeZoom(float factor, Point? anchored = null)
+    {
+        FinishTitle(true);
+        Point anchor = anchored ?? new Point(Width/2, Height/2);
+        var world = World(anchor);
+        zoom = Math.Clamp(zoom * factor, .08f, 4);
+        pan = new(anchor.X-Width/2f-world.X*ScaleFactor, anchor.Y-Height/2f-world.Y*ScaleFactor);
+        ZoomChanged?.Invoke(); Invalidate();
+    }
+    public void Fit()
+    {
+        FinishTitle(true);
+        if (!IsHandleCreated) return;
+        using var g = CreateGraphics();
+        LayoutIfNeeded(g);
+        if (boxes.Count == 0) return;
+        RectangleF all = boxes.Values.Select(b => b.Bounds).Aggregate(RectangleF.Union);
+        zoom = Math.Clamp(Math.Min((Width-64)/Math.Max(1,all.Width),(Height-64)/Math.Max(1,all.Height))*96f/DeviceDpi,.08f,1f);
+        pan = new(-(all.X+all.Width/2)*ScaleFactor, -(all.Y+all.Height/2)*ScaleFactor);
+        ZoomChanged?.Invoke(); Invalidate();
+    }
+
+    public void BeginRename()
+    {
+        if (editor is not null || !IsHandleCreated) return;
+        using var g = CreateGraphics();
+        LayoutIfNeeded(g);
+        if (!boxes.TryGetValue(selected, out var b)) return;
+        var onScreen = ScreenPoint(new(MidX(b),MidY(b)));
+        if (!ClientRectangle.Contains(Point.Round(onScreen))) SelectTopic(selected,true);
+        editingId = selected; draft = b.Topic.Title;
+        var input = new InlineTitle { Multiline = true, WordWrap = true, BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = HorizontalAlignment.Center, Text = draft, AcceptsReturn = true, AccessibleName = "主题名称" };
+        editor = input;
+        input.Font = new Font(Face(b.Level).FontFamily, Math.Max(9,Face(b.Level).Size*ScaleFactor), Face(b.Level).Style, GraphicsUnit.Pixel);
+        Controls.Add(input);
+        PositionEditor();
+        input.TextChanged += (_,_) => { draft = input.Text.Replace("\r\n","\n"); invalidScene = true; PositionEditor(); Invalidate(); };
+        input.KeyDown += (_,e) => {
+            if (input.Composing) return;
+            if (e.KeyCode == Keys.Escape || (e.KeyCode == Keys.Enter && !e.Shift))
+            { e.SuppressKeyPress = true; FinishTitle(e.KeyCode != Keys.Escape); Focus(); }
+        };
+        input.LostFocus += (_,_) => FinishTitle(true);
+        input.SelectAll(); input.Focus();
+    }
+
+    void PositionEditor()
+    {
+        if (editor is null || editingId is null) return;
+        using var g = CreateGraphics();
+        LayoutIfNeeded(g);
+        if (!boxes.TryGetValue(editingId,out var b)) return;
+        float imageOffset = b.Image is { } image ? image.Height+6 : 0;
+        var tl = ScreenPoint(new PointF(b.Bounds.Left+4,b.Bounds.Top+3+imageOffset));
+        editor.Bounds = new((int)tl.X,(int)tl.Y,Math.Max(32,(int)((b.Width-8)*ScaleFactor)),
+            Math.Max(editor.Font.Height+6,(int)((b.Height-6-imageOffset)*ScaleFactor)));
+    }
+
+    public void FinishTitle(bool commit)
+    {
+        if (editor is null || editingId is null) return;
+        var input = editor; var id = editingId; var value = draft;
+        editor = null; editingId = null; invalidScene = true;
+        Controls.Remove(input); input.Font.Dispose(); input.Dispose();
+        if (commit) Renamed?.Invoke(id, value);
+        Invalidate();
+    }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { ClearPictures(); rootFont.Dispose(); branchFont.Dispose(); leafFont.Dispose(); smallFont.Dispose(); centered.Dispose(); }
+        base.Dispose(disposing);
+    }
+}

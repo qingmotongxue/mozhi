@@ -1,10 +1,16 @@
 # 墨枝
 
-墨枝是用 Swift 和 AppKit 编写的轻量 macOS 思维导图编辑器。可以在本机打开、编辑和保存 `.xmind`，也可以通过原生 MCP 让 AI 直接操作导图。
+墨枝是一款本地思维导图编辑器，提供 macOS 版和 Windows x64 预览版。可以打开、编辑和保存 `.xmind`，也可以通过 MCP 让 AI 在后台操作导图。
 
-[下载 macOS 安装包](https://github.com/qingmotongxue/mozhi/releases/latest)
+[下载 macOS 安装包和 Windows 便携包](https://github.com/qingmotongxue/mozhi/releases/latest)
 
-## 实机截图
+**Windows 版未经 Windows 实机测试。** Windows 首版支持现代 XMind 与 XMind 8、主题编辑、子画布、大纲、最近文件、纯文本笔记、标签、链接和后台 MCP。功能范围和快捷键见 [Windows 版说明](Windows/README.md)。
+
+## macOS 实机截图
+
+### 主题笔记、标签和链接
+
+![墨枝在 macOS 上编辑新品评审导图的主题笔记、标签和链接](docs/screenshots/macos-topic-details.png)
 
 ### 100% 居中与子画布标签
 
@@ -26,7 +32,7 @@
 
 ![墨枝在 macOS 夜间模式下显示上新排期时间轴](docs/screenshots/macos-timeline-dark.png)
 
-## 功能
+## macOS 功能
 
 - 左侧栏可切换「大纲」和「最近打开」。启动时即可按缩略图、文件名或文件夹找回导图，点选后在当前窗口继续编辑。按 ⇧⌘O 可随时打开最近列表。
 - 打开导图或切换子画布时，中心主题以 100% 居中显示。按 ⌘0 可查看整张导图。
@@ -34,16 +40,19 @@
 - 打开和保存现代 `.xmind` 与 XMind 8 文件，可导出 XMind 副本、PNG、PDF 和 Markdown。
 - 提供双向导图、左右逻辑图、向下组织图、时间轴和大纲视图。
 - 支持框选、拖动主题、折叠分支、概要、外框和可调节的关联线。
+- 在「插入」里给主题写笔记、添加标签。笔记支持粗体、斜体、下划线、列表和超链接。点击主题旁的笔记图标或下方的标签即可继续编辑。
+- 主题可以链接到网页、本地文件、文件夹或其他画布的主题。点击链接图标即可打开目标。本地文件链接指向原件，需要随导图携带的文件可用「插入文件」作为附件。
 - 图片显示在主题文字上方，可单独选中并拖动角点等比缩放。图片和附件随 `.xmind` 保存。
 - 支持文件名原位编辑、已命名文档的自动保存和夜间模式。
 
 ## 安装
 
-适用于 Apple 芯片、macOS 13 及以上。下载 DMG 并打开，将「墨枝」拖到「应用程序」。
-
-发布包采用本地临时签名，尚未经过 Apple 公证。下方也提供了从源码构建的方法。
+- **macOS（Apple 芯片，macOS 13 及以上）**　打开 DMG，将「墨枝」拖到「应用程序」。发布包采用本地临时签名，尚未经过 Apple 公证。
+- **Windows（x64）**　将 ZIP 完整解压，双击 `Mozhi.exe`。便携包内含 .NET 桌面运行时。
 
 ## 连接 AI
+
+Windows 版点击「AI 连接」即可复制当前可执行文件的 MCP 配置，支持在后台创建、读取、编辑和保存文件。macOS 的连接方式如下。
 
 点击工具栏右上方带代码括号的接口图标，打开「AI 连接」。可以复制 MCP 客户端配置或 Codex 添加命令，也可以暂停本地 AI 控制。
 
@@ -59,6 +68,8 @@ codex mcp add mozhi -- '/Applications/墨枝.app/Contents/MacOS/Mozhi' --mcp
 
 ## 从源码构建
 
+### macOS
+
 需要 macOS 和 Xcode Command Line Tools。构建 Apple 芯片版本时，在仓库根目录执行以下命令。
 
 ```bash
@@ -73,6 +84,14 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install 'dmgbuild==1.6.7'
 bash package-dmg.sh "$PWD/build/墨枝.app" "$PWD/build/Mozhi-macOS-arm64.dmg"
+```
+
+### Windows x64
+
+使用 .NET 10 SDK 和 Python 3，在仓库根目录执行以下命令。脚本会在 `build` 中生成包含可执行文件、使用说明和许可证的 ZIP。
+
+```bash
+python3 Windows/package.py
 ```
 
 ## 许可证

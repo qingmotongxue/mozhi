@@ -105,8 +105,9 @@ enum MozhiMCPTool: String, CaseIterable {
         let ids: MapObject = ["type": "array", "items": id, "minItems": 1, "maxItems": 200]
         let alternatives = [
             operation("add_topic", "新增指定父主题的子主题。省略 parentId 时添加到中心主题下。", ["parentId": id, "title": title, "ref": ref], ["title"]),
-            operation("update_topic", "更新名称、纯文本备注、标签或折叠状态。空字符串或空列表可以清除字段。", [
+            operation("update_topic", "更新名称、纯文本备注、标签、链接或折叠状态。空字符串或空列表可以清除字段。", [
                 "topicId": id, "title": title, "notes": Self.text("纯文本备注。"),
+                "link": Self.text("网页、本地 file URL 或 xmind:#主题ID。空字符串移除链接。"),
                 "labels": ["type": "array", "items": ["type": "string"], "maxItems": 30],
                 "folded": ["type": "boolean"]
             ], ["topicId"]),

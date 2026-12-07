@@ -76,6 +76,26 @@ struct MapScene {
         }
     }
 
+    struct LabelLayout {
+        static let font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        var chips: [(name: String, frame: CGRect)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+
+        init(_ labels: [String], maxWidth: CGFloat) {
+            var x: CGFloat = 0, y: CGFloat = 3
+            for name in labels where !name.isEmpty {
+                let w = min(maxWidth, 12 + ceil((name as NSString).size(withAttributes: [.font: Self.font]).width))
+                if x > 0, x + w > maxWidth { x = 0; y += 18 }
+                let frame = CGRect(x: x, y: y, width: w, height: 15)
+                chips.append((name, frame))
+                width = max(width, frame.maxX)
+                height = frame.maxY
+                x = frame.maxX + 4
+            }
+        }
+    }
+
     struct Node {
         let topic: MapObject
         let parent: String?
@@ -90,6 +110,7 @@ struct MapScene {
         let image: NSImage?
         let imageSize: CGSize
         let widthWithoutImage: CGFloat
+        let labelLayout: LabelLayout
 
         var id: String { topic.id }
         var childCount: Int { topic.children().count + topic.children("summary").count }
@@ -97,7 +118,10 @@ struct MapScene {
             (topic.noteText.isEmpty ? 0 : 1) + (topic.link.isEmpty ? 0 : 1) + (topic.markerIDs.isEmpty ? 0 : 1)
         }
         private var titleInset: CGFloat { depth == 0 ? 21 : 12 }
-        private var labelsHeight: CGFloat { topic.labels.isEmpty ? 0 : 15 }
+        var occupiedRect: CGRect {
+            CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + labelLayout.height)
+        }
+        func chipFrame(_ local: CGRect) -> CGRect { local.offsetBy(dx: rect.minX, dy: rect.maxY) }
         var imageLayoutPadding: CGSize {
             CGSize(width: titleInset * 2 + CGFloat(indicatorCount * 15), height: rect.height - imageSize.height)
         }
@@ -105,17 +129,17 @@ struct MapScene {
         var imageRect: CGRect? {
             guard image != nil, imageSize.width > 0, imageSize.height > 0 else { return nil }
             let verticalPadding: CGFloat = depth == 0 ? 24 : 14
-            let availableHeight = rect.height - verticalPadding - titleHeight - labelsHeight - MapScene.imageGap
+            let availableHeight = rect.height - verticalPadding - titleHeight - MapScene.imageGap
             let scale = min(1, (rect.width - titleInset * 2) / imageSize.width, availableHeight / imageSize.height)
             guard scale > 0 else { return nil }
             let width = imageSize.width * scale
             let height = imageSize.height * scale
-            let top = rect.midY - (height + MapScene.imageGap + titleHeight + labelsHeight) / 2
+            let top = rect.midY - (height + MapScene.imageGap + titleHeight) / 2
             return CGRect(x: rect.midX - width / 2, y: top, width: width, height: height)
         }
 
         var titleRect: CGRect {
-            let top = imageRect.map { $0.maxY + MapScene.imageGap } ?? rect.midY - (titleHeight + labelsHeight) / 2
+            let top = imageRect.map { $0.maxY + MapScene.imageGap } ?? rect.midY - titleHeight / 2
             return CGRect(x: rect.minX + titleInset, y: top,
                           width: max(1, rect.width - titleInset * 2 - CGFloat(indicatorCount * 15)), height: titleHeight)
         }
@@ -123,7 +147,7 @@ struct MapScene {
             Node(topic: topic, parent: parent, rect: rect, depth: depth, color: color, direction: direction,
                  folded: folded, titleHeight: titleHeight, displayText: displayText, wrappedTitle: wrappedTitle,
                  image: image, imageSize: imageSize,
-                 widthWithoutImage: widthWithoutImage)
+                 widthWithoutImage: widthWithoutImage, labelLayout: labelLayout)
         }
     }
 
@@ -238,7 +262,7 @@ struct MapScene {
         var topic = node.topic
         topic["title"] = title
         let draft = Metric(topic, depth: node.depth, folded: node.folded, image: image)
-        guard draft.size != node.rect.size || draft.titleHeight != node.titleHeight else { return nil }
+        guard draft.size != node.occupiedRect.size || draft.titleHeight != node.titleHeight else { return nil }
         return relayout(with: draft, in: sheet, expanded: expanded, image: image)
     }
 
@@ -332,6 +356,7 @@ struct MapScene {
         let image: NSImage?
         let imageSize: CGSize
         let widthWithoutImage: CGFloat
+        let labelLayout: LabelLayout
         var children: [PlacedBranch] = []
         var span: CGFloat = 0
 
@@ -342,7 +367,8 @@ struct MapScene {
             self.depth = depth
             self.folded = folded
             if let measured {
-                size = measured.rect.size
+                size = measured.occupiedRect.size
+                labelLayout = measured.labelLayout
                 titleHeight = measured.titleHeight
                 displayText = measured.displayText
                 wrappedTitle = measured.wrappedTitle
@@ -369,8 +395,7 @@ struct MapScene {
             let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
             let unbounded = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             let natural = displayText.boundingRect(with: unbounded, options: options)
-            let labelText = topic.labels.joined(separator: " · ")
-            let labelsWidth = min(maxWidth, (labelText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10)]).width)
+            labelLayout = LabelLayout(topic.labels, maxWidth: maxWidth)
             let flags = (topic.noteText.isEmpty ? 0 : 1) + (topic.link.isEmpty ? 0 : 1) + (topic.markerIDs.isEmpty ? 0 : 1)
             let image = topic.imagePath.flatMap(image)
             self.image = image
@@ -389,7 +414,7 @@ struct MapScene {
             let minimumWidth: CGFloat = depth == 0 ? 154 : (depth == 1 ? 104 : 80)
             let inset: CGFloat = (depth == 0 ? 42 : 24) + CGFloat(flags * 15)
             let minimumHeight: CGFloat = depth == 0 ? 60 : (depth == 1 ? 38 : 32)
-            widthWithoutImage = max(minimumWidth, max(min(ceil(natural.width), maxWidth), labelsWidth) + inset)
+            widthWithoutImage = max(minimumWidth, min(ceil(natural.width), maxWidth) + inset, labelLayout.width)
             let width = max(widthWithoutImage, imageSize.width + inset)
             let titleWidth = width - inset
             let wraps = natural.width > titleWidth || displayText.string.rangeOfCharacter(from: .newlines) != nil
@@ -397,7 +422,7 @@ struct MapScene {
             titleHeight = max(17, ceil(wrappedTitle?.height ?? natural.height))
             size = CGSize(width: width,
                           height: max(minimumHeight, titleHeight + (depth == 0 ? 24 : 14))
-                            + (labelText.isEmpty ? 0 : 15) + (image == nil ? 0 : imageSize.height + MapScene.imageGap))
+                            + labelLayout.height + (image == nil ? 0 : imageSize.height + MapScene.imageGap))
         }
     }
 
@@ -496,14 +521,14 @@ struct MapScene {
             if foldAnchors[id] == nil { foldAnchors[id] = .branch(stem) }
         }
         let axisGap = p.depth == 0 ? 75.0 : 54.0
-        let center = direction.isVertical ? p.rect.midX : p.rect.midY
+        let center = direction.isVertical ? p.rect.midX : p.occupiedRect.midY
         for (index, child, offset) in children {
             let mid = center + offset
             let point: CGPoint
             switch direction {
             case .right: point = CGPoint(x: p.rect.maxX + axisGap + child.size.width / 2, y: mid)
             case .left: point = CGPoint(x: p.rect.minX - axisGap - child.size.width / 2, y: mid)
-            case .down: point = CGPoint(x: mid, y: p.rect.maxY + axisGap + child.size.height / 2)
+            case .down: point = CGPoint(x: mid, y: p.occupiedRect.maxY + axisGap + child.size.height / 2)
             case .up: point = CGPoint(x: mid, y: p.rect.minY - axisGap - child.size.height / 2)
             }
             plot(child, center: point, parent: id, direction: direction,
@@ -542,21 +567,21 @@ struct MapScene {
     private mutating func put(_ metric: Metric, center: CGPoint, parent: String?, color: Int, direction: Direction) {
         let node = Node(topic: metric.topic, parent: parent,
                         rect: CGRect(x: center.x - metric.size.width / 2, y: center.y - metric.size.height / 2,
-                                     width: metric.size.width, height: metric.size.height),
+                                     width: metric.size.width, height: metric.size.height - metric.labelLayout.height),
                         depth: metric.depth, color: color, direction: direction,
                         folded: metric.folded, titleHeight: metric.titleHeight,
                         displayText: metric.displayText, wrappedTitle: metric.wrappedTitle,
                         image: metric.image, imageSize: metric.imageSize,
-                        widthWithoutImage: metric.widthWithoutImage)
+                        widthWithoutImage: metric.widthWithoutImage, labelLayout: metric.labelLayout)
         nodes.append(node)
         byID[node.id] = node
-        bounds = bounds.union(node.rect)
+        bounds = bounds.union(node.occupiedRect)
     }
 
     private func subtreeAreas() -> [String: CGRect] {
         var areas: [String: CGRect] = [:]
         for node in nodes.reversed() {
-            let area = (areas[node.id] ?? .null).union(node.rect)
+            let area = (areas[node.id] ?? .null).union(node.occupiedRect)
             areas[node.id] = area
             if let parent = node.parent { areas[parent] = (areas[parent] ?? .null).union(area) }
         }
@@ -583,7 +608,7 @@ struct MapScene {
             let occupied = nodes.filter { node in
                 side.isVertical
                     ? abs(node.rect.midX - anchor.midX) < (metric.size.width + node.rect.width) / 2 + 15
-                    : abs(node.rect.midY - anchor.midY) < (metric.size.height + node.rect.height) / 2 + 15
+                    : abs(node.occupiedRect.midY - anchor.midY) < (metric.size.height + node.occupiedRect.height) / 2 + 15
             }
             switch side {
             case .right:
@@ -593,7 +618,7 @@ struct MapScene {
                 let edge = min(anchor.minX - 40, (occupied.map { $0.rect.minX }.min() ?? 0) - 18)
                 center = CGPoint(x: edge - metric.size.width / 2, y: anchor.midY)
             case .down:
-                let edge = max(anchor.maxY + 40, (occupied.map { $0.rect.maxY }.max() ?? 0) + 18)
+                let edge = max(anchor.maxY + 40, (occupied.map { $0.occupiedRect.maxY }.max() ?? 0) + 18)
                 center = CGPoint(x: anchor.midX, y: edge + metric.size.height / 2)
             case .up:
                 let edge = min(anchor.minY - 40, (occupied.map { $0.rect.minY }.min() ?? 0) - 18)

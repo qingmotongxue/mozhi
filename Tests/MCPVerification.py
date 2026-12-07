@@ -111,7 +111,8 @@ def verify_legacy(binary, environment, folder):
                 {"op": "add_topic", "title": "计划", "ref": "plan"},
                 {"op": "add_topic", "title": "复查", "parentId": "$plan", "ref": "review"},
                 {"op": "add_topic", "title": "验收", "parentId": "$plan", "ref": "accept"},
-                {"op": "update_topic", "topicId": "$review", "notes": "本机直接读写", "labels": ["验证"]},
+                {"op": "update_topic", "topicId": "$review", "notes": "本机直接读写", "labels": ["验证"],
+                 "link": "https://example.org/review"},
                 {"op": "add_relationship", "fromId": "$review", "toId": "$accept", "title": "完成后"},
                 {"op": "add_boundary", "topicIds": ["$review", "$accept"], "title": "质检"},
                 {"op": "add_summary", "topicIds": ["$review", "$accept"], "title": "整理", "ref": "summary"},
@@ -137,6 +138,7 @@ def verify_legacy(binary, environment, folder):
         assert plan["summaries"][0]["topicId"] == updated["refs"]["summary"]
         search = client.tool("read_map", documentId=document_id, query="直接读写", limit=1)
         assert search["total"] == 1 and search["topics"][0]["labels"] == ["验证"]
+        assert search["topics"][0]["link"] == "https://example.org/review"
         page = client.tool("read_map", documentId=document_id, depth=5, limit=2)
         assert page["nextOffset"] == 2 and page["total"] == view["total"]
 

@@ -7,3 +7,7 @@ build/
 *.xmind
 *.xcresult/
 __pycache__/
+Windows/**/bin/
+Windows/**/obj/
+Tests/WindowsVerification/bin/
+Tests/WindowsVerification/obj/

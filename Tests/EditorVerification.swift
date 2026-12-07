@@ -11,6 +11,11 @@ enum EditorVerification {
 
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--topic-inserts") {
+                try verifyTopicInserts(at: folder)
+                print("PASS: Rich notes, labels, and links in the native editor")
+                exit(EXIT_SUCCESS)
+            }
             if CommandLine.arguments.contains("--recent-files") {
                 try verifyRecentFiles(at: folder)
                 try verifyRecentSidebar(at: folder)
@@ -44,6 +49,7 @@ enum EditorVerification {
                 fflush(stdout)
                 exit(EXIT_SUCCESS)
             }
+            try verifyTopicInserts(at: folder)
             try verifyContainers(at: folder)
             try verifyTimeline(at: folder)
             try verifyBoundarySpacing(at: folder)
@@ -78,6 +84,165 @@ enum EditorVerification {
                    editor.activeTopicIDs == [root.id] && abs(frame.midX - canvas.bounds.midX) < 0.5 &&
                    abs(frame.midY - canvas.bounds.midY) < 0.5,
                    "The selected root opens at actual size in the center of the visible canvas")
+    }
+
+    private static func verifyTopicInserts(at folder: URL) throws {
+        let doc = MindDocument()
+        let file = folder.appendingPathComponent("项目资料 复盘.txt")
+        try Data("资料".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var root = newTopic("新品评审"), review = newTopic("评审要点"), deliver = newTopic("交付资料")
+        let target = newTopic("复盘清单")
+        deliver["labels"] = ["待确认", "运营"]
+        root.setChildren([review, deliver, newTopic("发布排期")])
+        root["structureClass"] = MapLayout.right.rawValue
+        doc.change("示例") { book in
+            book.sheets = [newSheet("项目计划", root: root), newSheet("行动记录", root: target)]
+            return true
+        }
+        var openedURLs: [URL] = []
+        let editor = EditorController(model: doc, openExternalURL: { openedURLs.append($0); return true })
+        doc.addWindowController(editor)
+        guard let window = editor.window else { throw Failure("Missing editor") }
+        defer { window.orderOut(nil); doc.close() }
+        window.makeKeyAndOrderFront(nil)
+        editor.surface.layoutSubtreeIfNeeded()
+        let canvas = editor.surface.canvas
+        let firstSheet = doc.workbook.sheets[0].id
+
+        func open(_ kind: TopicInsert, _ id: String) throws -> TopicInspector {
+            let menu = editor.canvasMenu(for: id)
+            let items = kind == .note || kind == .labels ? menu : menu.item(withTitle: "链接")?.submenu
+            guard let item = items?.item(withTitle: kind.title), let action = item.action,
+                  NSApp.sendAction(action, to: item.target, from: item),
+                  let panel = editor.surface.topicInspector, panel.kind == kind, panel.window === window,
+                  window.attachedSheet == nil else { throw Failure("Missing inline editor for " + kind.title) }
+            return panel
+        }
+        let panel = try open(.note, review.id)
+        let note = panel.note
+        note.insertText("发布前确认\n商品素材\n交付链接", replacementRange: NSRange(location: 0, length: 0))
+        note.setSelectedRange(NSRange(location: 0, length: 5))
+        for style in ["bold", "italic", "underline"] { note.toggle(style) }
+        let listText = (note.string as NSString).range(of: "商品素材")
+        note.setSelectedRange(NSRange(location: NSMaxRange(listText), length: 0))
+        note.toggleList("bullet")
+        try expect(note.string.contains("• 商品素材") && note.selectedRange().length == 0, "List formatting preserves the insertion caret")
+        let linkRange = (note.string as NSString).range(of: "交付链接")
+        note.applyLink(URL(string: "https://example.org/review")!, range: linkRange)
+        note.setSelectedRange(NSRange(location: 0, length: 0))
+        panel.apply.performClick(nil)
+        review = doc.workbook.topic(review.id, in: 0)!
+        let rich = TopicNotes.text(in: review)
+        let attrs = TopicNotes.styles(rich.attributes(at: 0, effectiveRange: nil))
+        try expect(attrs["bold"] as? Bool == true && attrs["italic"] as? Bool == true && attrs["underline"] as? Bool == true &&
+                   rich.attribute(.link, at: rich.length - 1, effectiveRange: nil) != nil && rich.string.contains("• 商品素材"),
+                   "Rich format, hyperlinks, and list structure survive committing the editor")
+        let literal = NSAttributedString(string: "2026. 计划\n\n", attributes: TopicNotes.base)
+        let literalRecord = TopicNotes.record(literal, previous: nil) ?? [:]
+        try expect(TopicNotes.text(in: ["notes": literalRecord]).string == literal.string,
+                   "Plain numbered text and trailing blank lines round-trip without becoming a list")
+        let revision = doc.mcpRevision
+        let repeatNote = try open(.note, review.id)
+        repeatNote.apply.performClick(nil)
+        try expect(doc.mcpRevision == revision, "Viewing a rich note preserves all source data without an undo entry")
+
+        let tags = try open(.labels, review.id)
+        tags.input.currentEditor()?.string = "运营，待确认、运营"
+        tags.apply.performClick(nil)
+        guard let node = canvas.scene?.byID[review.id], let chip = node.labelLayout.chips.first else { throw Failure("Missing label chips") }
+        try expect(node.labelLayout.chips.count == 2 && node.chipFrame(chip.frame).minY > node.rect.maxY,
+                   "Distinct tags occupy separate badges beneath the topic")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+        func click(_ point: CGPoint) {
+            let p = canvas.viewport(CGRect(origin: point, size: .zero)).origin
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: p, in: canvas))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: p, in: canvas))
+        }
+        let chipRect = node.chipFrame(chip.frame)
+        click(CGPoint(x: chipRect.midX, y: chipRect.midY))
+        try expect(editor.surface.topicInspector?.kind == .labels, "Clicking a visible chip reopens its labels")
+        editor.surface.topicInspector?.cancel.performClick(nil)
+        guard let noteIcon = canvas.indicatorFrame("note.text", for: review.id) else { throw Failure("Missing note icon") }
+        click(CGPoint(x: noteIcon.midX, y: noteIcon.midY))
+        guard let reopenedText = editor.surface.topicInspector?.note, let layout = reopenedText.layoutManager,
+              let textContainer = reopenedText.textContainer else { throw Failure("The note icon did not reopen its text") }
+        editor.surface.layoutSubtreeIfNeeded()
+        layout.ensureLayout(for: textContainer)
+        let glyph = layout.glyphIndexForCharacter(at: reopenedText.string.utf16.count - 1)
+        let bounds = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
+        let anchor = CGPoint(x: bounds.midX + reopenedText.textContainerOrigin.x, y: bounds.midY + reopenedText.textContainerOrigin.y)
+        reopenedText.mouseDown(with: mouse(.leftMouseDown, at: anchor, in: reopenedText))
+        reopenedText.mouseUp(with: mouse(.leftMouseUp, at: anchor, in: reopenedText))
+        try expect(openedURLs.last?.absoluteString == "https://example.org/review", "A single click on a note hyperlink follows the URL")
+        editor.surface.topicInspector?.apply.performClick(nil)
+        let web = try open(.web, review.id)
+        web.input.currentEditor()?.string = "invalid input"
+        web.apply.performClick(nil)
+        try expect(editor.surface.topicInspector === web && doc.workbook.topic(review.id, in: 0)?.link == "",
+                   "An invalid URL leaves the edit open without writing the file")
+        web.input.currentEditor()?.string = "example.org/review"
+        web.apply.performClick(nil)
+        try expect(doc.workbook.topic(review.id, in: 0)?.link == "https://example.org/review", "Web links normalize a pasted hostname")
+        guard let webIcon = canvas.indicatorFrame("link", for: review.id) else { throw Failure("Missing website link icon") }
+        openedURLs.removeAll()
+        click(CGPoint(x: webIcon.midX, y: webIcon.midY))
+        try expect(openedURLs.first?.absoluteString == "https://example.org/review", "Clicking a topic web icon follows the saved URL")
+        let inside = try open(.topic, review.id)
+        inside.input.currentEditor()?.string = target.title
+        inside.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: inside.input))
+        inside.apply.performClick(nil)
+        try expect(doc.workbook.topic(review.id, in: 0)?.link == "xmind:#" + target.id, "A second sheet is searchable by topic title")
+        guard let topicIcon = canvas.indicatorFrame("arrow.turn.down.right", for: review.id) else { throw Failure("Missing topic link icon") }
+        click(CGPoint(x: topicIcon.midX, y: topicIcon.midY))
+        try expect(editor.sheetIndex == 1 && editor.activeTopicID == target.id, "Opening an internal link focuses the destination sheet and topic")
+        editor.focusMCPTopic(review.id, sheetID: firstSheet)
+
+        for kind in [TopicInsert.file, .folder] {
+            let url = kind == .file ? file : folder
+            editor.showTopicInspector(kind, id: deliver.id)
+            guard let chooser = window.attachedSheet as? NSOpenPanel else { throw Failure("Missing native URL chooser") }
+            try expect(chooser.canChooseDirectories == (kind == .folder) && chooser.canChooseFiles == (kind == .file),
+                       "Native chooser accepts the requested target type")
+            chooser.cancel(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.16))
+            editor.setTopicLink(URL(fileURLWithPath: url.path, isDirectory: kind == .folder).absoluteString, topic: deliver.id, sheet: firstSheet)
+            guard let stored = doc.workbook.topic(deliver.id, in: 0), let reopened = URL(string: stored.link) else { throw Failure("Missing file link") }
+            try expect(reopened.path == url.path && reopened.hasDirectoryPath == (kind == .folder) && stored.attachmentPath == nil,
+                       "Local file and directory links preserve the original target")
+            guard let icon = canvas.indicatorFrame(kind == .folder ? "folder" : "doc", for: deliver.id) else { throw Failure("Missing local link icon") }
+            click(CGPoint(x: icon.midX, y: icon.midY))
+            try expect(openedURLs.last?.path == url.path, "Clicking the local link sends the original file or directory to macOS")
+        }
+        let reopenedNote = try open(.note, review.id)
+        let before = doc.mcpRevision
+        reopenedNote.note.insertText("取消", replacementRange: NSRange(location: 0, length: 0))
+        reopenedNote.cancel.performClick(nil)
+        try expect(doc.mcpRevision == before && !doc.workbook.topic(review.id, in: 0)!.noteText.contains("取消"), "Escape/cancel discards a draft")
+
+        let sample = try open(.note, review.id)
+        sample.note.setSelectedRange(NSRange(location: 0, length: 0))
+        window.displayIfNeeded()
+        try capture(editor.surface, at: folder.appendingPathComponent("topic-inserts.png"))
+        sample.apply.performClick(nil)
+
+        for legacy in [false, true] {
+            var book = Workbook()
+            let container = legacy ? try XMindFile(data: Data(contentsOf: folder.appendingPathComponent("legacy-original.xmind")), workbook: &book) : XMindFile()
+            let id = book.sheets[0].root.id
+            book.edit(id, in: 0) {
+                $0["notes"] = review["notes"]
+                $0["labels"] = ["交付", "运营"]
+                $0["href"] = file.absoluteString
+            }
+            var saved = Workbook()
+            _ = try XMindFile(data: container.encode(book), workbook: &saved)
+            let restored = saved.sheets[0].root
+            let value = TopicNotes.text(in: restored)
+            try expect(value.string == rich.string && TopicNotes.styles(value.attributes(at: 0, effectiveRange: nil))["bold"] as? Bool == true &&
+                       value.attribute(.link, at: value.length - 1, effectiveRange: nil) != nil && restored.labels == ["交付", "运营"] &&
+                       restored.link == file.absoluteString, "Native and legacy XMind packages preserve rich notes, links and labels")
+        }
     }
 
     private static func verifyRecentFiles(at folder: URL) throws {
@@ -592,20 +757,29 @@ enum EditorVerification {
         doc.history.redo()
         try expect(doc.workbook.topic(addedID, in: 0)?.title == "编辑回读", "Document redo")
         let context = editor.canvasMenu(for: addedID)
-        guard let details = context.items.first(where: { $0.title == "编辑备注、标签与链接" }), let action = details.action else {
-            throw Failure("Topic metadata is missing from the context menu")
+        func openDetail(_ name: String, in menu: NSMenu) throws -> TopicInspector {
+            guard let item = menu.item(withTitle: name), let action = item.action,
+                  NSApp.sendAction(action, to: item.target, from: item), let panel = editor.surface.topicInspector else {
+                throw Failure("Missing topic editor: " + name)
+            }
+            return panel
         }
-        NSApp.sendAction(action, to: details.target, from: details)
-        guard let fields = editor.surface.topicInfoFields else { throw Failure("The topic editor did not open in the document") }
-        try expect(window.attachedSheet == nil && window.firstResponder === fields.note && fields.window === window,
-                   "Topic metadata is edited in the document window")
-        fields.note.string = "备注已回读"
-        fields.labels.stringValue = "样机、已验证"
-        fields.link.stringValue = "https://example.org/"
-        fields.apply.performClick(nil)
-        try expect(editor.surface.topicInfoFields == nil, "Applying metadata closes the temporary editor")
+        let note = try openDetail("笔记", in: context)
+        try expect(window.attachedSheet == nil && window.firstResponder === note.note && note.window === window,
+                   "Notes are edited over the canvas in the document window")
+        note.note.string = "备注已回读"
+        note.apply.performClick(nil)
+        let labels = try openDetail("标签", in: context)
+        labels.input.currentEditor()?.string = "样机、已验证"
+        labels.apply.performClick(nil)
+        guard let links = context.item(withTitle: "链接")?.submenu else { throw Failure("Missing link types") }
+        let web = try openDetail("网页", in: links)
+        web.input.currentEditor()?.string = "https://example.org/"
+        web.apply.performClick(nil)
+        try expect(editor.surface.topicInspector == nil, "Applying metadata closes the temporary editor")
         let savedTopic = doc.workbook.topic(addedID, in: 0)
-        try expect(savedTopic?.noteText == "备注已回读" && savedTopic?.labels == ["样机", "已验证"], "Topic metadata remains editable")
+        try expect(savedTopic?.noteText == "备注已回读" && Set(savedTopic?.labels ?? []) == ["样机", "已验证"] &&
+                   savedTopic?.link == "https://example.org/", "Topic metadata remains editable")
         let branch = doc.workbook.sheets[0].root.children()[0]
         editor.canvasMoved(addedID, onto: branch.id, placement: .inside)
         try expect(doc.workbook.topic(branch.id, in: 0)?.children().last?.id == addedID, "Move under a different parent")
@@ -1846,7 +2020,7 @@ enum EditorVerification {
                        y: canvas.bounds.midY + (point.y - scene.midY) * canvas.zoom)
     }
 
-    private static func mouse(_ type: NSEvent.EventType, at point: CGPoint, in canvas: MapCanvas,
+    private static func mouse(_ type: NSEvent.EventType, at point: CGPoint, in canvas: NSView,
                               clicks: Int = 1, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
         NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: modifiers,
                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: canvas.window?.windowNumber ?? 0,

@@ -423,12 +423,18 @@ private struct MCPBatch {
             let title = try arguments.text("title", limit: 8_000, allowEmpty: true)
             let notes = try arguments.text("notes", limit: 96_000, allowEmpty: true)
             let labels = try arguments.strings("labels", count: 0...30, bytes: 400)
+            let link = try arguments.text("link", limit: 8_000, allowEmpty: true)
+            if let link, !link.isEmpty, !TopicLink.canOpen(link) { throw MCPFailure("链接地址无效。") }
             let folded = try arguments.boolean("folded")
-            guard title != nil || notes != nil || labels != nil || folded != nil else {
+            guard title != nil || notes != nil || labels != nil || link != nil || folded != nil else {
                 throw MCPFailure("请指定需要更新的内容。")
             }
             edited = (title != nil && title != previous.title) || (notes != nil && notes != previous.noteText)
                 || (labels != nil && labels != previous.labels) || (folded != nil && folded != previous.isFolded)
+                || (link != nil && link != previous.link)
+            if let link, link != previous.link, !workbook.setLink(link, on: previous.id, in: sheetIndex) {
+                throw MCPFailure("主题层级已满，无法为原附件保留子主题。")
+            }
             if edited {
                 workbook.edit(previous.id, in: sheetIndex) { entry in
                     if let title { entry["title"] = title }
