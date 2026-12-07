@@ -20,8 +20,11 @@ internal sealed partial class MapCanvas : Control
     sealed class Box(Topic topic, int level, int color)
     {
         public readonly Topic Topic = topic;
+        public readonly string Id = topic.Id;
         public readonly int Level = level, Color = color;
         public readonly List<Box> Children = [];
+        public Box? FloatingRoot;
+        public bool Floating => FloatingRoot == this;
         public string Title = "", Labels = "";
         public float Width, Height, TitleHeight, Span, Before, After;
         public SizeF TextSize;
@@ -38,6 +41,7 @@ internal sealed partial class MapCanvas : Control
     readonly Font smallFont = new("Microsoft YaHei UI", 11, GraphicsUnit.Pixel);
     readonly StringFormat centered = new() { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
     readonly Dictionary<string,Box> boxes = [];
+    readonly List<Box> floatingRoots = [];
     readonly List<(Box Parent, Box Child)> lines = [];
     MapDocument? document;
     readonly Dictionary<string, Bitmap?> pictures = [];
@@ -55,8 +59,11 @@ internal sealed partial class MapCanvas : Control
     string draft = "";
 
     public event Action<string>? Selected;
+    public event Action<string>? Hovered;
     public event Action<string, string>? Renamed;
     public event Action<string>? FoldRequested;
+    public event Action<PointF>? CreateFloating;
+    public event Func<bool>? CanSelectOnHover;
     public event Action? ZoomChanged;
     public float Zoom => zoom;
     float ScaleFactor => DeviceDpi / 96f * zoom;
@@ -70,13 +77,18 @@ internal sealed partial class MapCanvas : Control
         BackColor = Paper;
         TabStop = true;
         DoubleBuffered = true;
-        SetStyle(ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.ResizeRedraw | ControlStyles.Selectable | ControlStyles.StandardDoubleClick, true);
         AccessibleName = "思维导图画布";
     }
 
     public void Display(MapDocument doc, Sheet value, string selectedId, bool reset)
     {
-        if (document != doc || sheet?.Id != value.Id) ClearObjectSelection();
+        if (document != doc || sheet?.Id != value.Id)
+        {
+            ClearObjectSelection();
+            previousClick = null;
+        }
+        hoverFold = null;
         if (document != doc) { ClearPictures(); document = doc; }
         sheet = value; selected = selectedId; invalidScene = true;
         if (reset) { zoom = 1; pan = PointF.Empty; ZoomChanged?.Invoke(); }
@@ -120,7 +132,7 @@ internal sealed partial class MapCanvas : Control
             b.Width = Math.Max(b.Width,b.Image.Value.Width+22);
             b.Height += b.Image.Value.Height+6;
         }
-        var children = t.AllChildren().ToList();
+        var children = t.AllChildren().Where(row => level != 0 || row.Group != "detached").ToList();
         if (t.Folded) b.Hidden = children.Count;
         else
             for (int i = 0; i < children.Count; i++)
@@ -139,6 +151,7 @@ internal sealed partial class MapCanvas : Control
             top += child.Before;
             float x = side > 0 ? parent.Bounds.Right + 64 : parent.Bounds.Left - 64 - child.Width;
             child.Side = side;
+            child.FloatingRoot = parent.FloatingRoot;
             child.Bounds = new RectangleF(x, top + (child.Span - child.Height) / 2, child.Width, child.Height);
             lines.Add((parent, child));
             Place(child, child.Children, side);
@@ -149,7 +162,7 @@ internal sealed partial class MapCanvas : Control
     void LayoutIfNeeded(Graphics g)
     {
         if (!invalidScene || sheet is null) return;
-        boxes.Clear(); lines.Clear();
+        boxes.Clear(); lines.Clear(); floatingRoots.Clear();
         root = Measure(g, sheet.Root, 0, 0);
         root.Bounds = new(-root.Width / 2, -root.Height / 2, root.Width, root.Height);
         int right = root.Topic.Layout switch {
@@ -157,6 +170,22 @@ internal sealed partial class MapCanvas : Control
             _ => root.Topic.RightCount(root.Children.Count) };
         Place(root, root.Children.GetRange(0, right), 1);
         Place(root, root.Children.GetRange(right, root.Children.Count - right), -1);
+        var detached = sheet.Root.Children("detached");
+        if (detached.Count != 0)
+        {
+            var area = boxes.Values.Select(b => b.Bounds).Aggregate(RectangleF.Union);
+            foreach (var topic in detached)
+            {
+                var b = Measure(g, topic, 1, boxes.Count % Branch.Length);
+                b.FloatingRoot = b;
+                floatingRoots.Add(b);
+                var position = topic.Position ?? new PointF(area.Left + (area.Width - b.Width) / 2,
+                                                            area.Bottom + 70 + (b.Span - b.Height) / 2);
+                b.Bounds = new(position, new SizeF(b.Width, b.Height));
+                Place(b, b.Children, 1);
+                area = RectangleF.Union(area, SubtreeBounds(b));
+            }
+        }
         BuildAnnotations(g);
         invalidScene = false;
     }
@@ -217,7 +246,7 @@ internal sealed partial class MapCanvas : Control
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         var center = Center;
         g.TranslateTransform(center.X, center.Y); g.ScaleTransform(ScaleFactor, ScaleFactor);
-        var view = new RectangleF(World(Point.Empty), new SizeF(Width / ScaleFactor, Height / ScaleFactor));
+        var view = new RectangleF(World(e.ClipRectangle.Location), new SizeF(e.ClipRectangle.Width / ScaleFactor, e.ClipRectangle.Height / ScaleFactor));
         DrawBoundaries(g,view);
         foreach (var (p, c) in lines)
         {
@@ -226,7 +255,10 @@ internal sealed partial class MapCanvas : Control
             using var pen = new Pen(Branch[c.Color], p.Level == 0 ? 2.1f : 1.5f);
             g.DrawBezier(pen, start, MidY(p), mid, MidY(p), mid, MidY(c), end, MidY(c));
         }
-        foreach (var b in boxes.Values)
+        var movingRoot = pointerTraveled ? floatingDrag?.Box : null;
+        IEnumerable<Box> drawOrder = movingRoot is null ? boxes.Values :
+            boxes.Values.Where(b => b.FloatingRoot != movingRoot).Concat(boxes.Values.Where(b => b.FloatingRoot == movingRoot));
+        foreach (var b in drawOrder)
         {
             var fr = RectangleF.Inflate(b.Bounds, 32, 4);
             if (!fr.IntersectsWith(view)) continue;
@@ -261,48 +293,99 @@ internal sealed partial class MapCanvas : Control
                 g.DrawString(b.Title, Face(b.Level), ink, new RectangleF(b.Bounds.Left+9, textY, b.Width-18, b.TitleHeight), centered);
             if (b.Labels.Length != 0)
                 g.DrawString(b.Labels, smallFont, ink, new RectangleF(b.Bounds.Left+8, textY+b.TitleHeight, b.Width-16, b.Bounds.Bottom-textY-b.TitleHeight-3), centered);
-            if (b.Hidden > 0)
-            {
-                var badge = Badge(b);
-                using var badgeBg = new SolidBrush(Paper);
-                g.FillEllipse(badgeBg, badge); g.DrawEllipse(border, badge);
-                using var badgeText = new SolidBrush(Ink);
-                g.DrawString(b.Hidden.ToString(), smallFont, badgeText, badge, centered);
-            }
         }
         DrawRelations(g,view);
+        using var badgeText = new SolidBrush(Ink);
+        foreach (var b in boxes.Values)
+        {
+            if (b.Hidden == 0 && b.Id != hoverFold) continue;
+            var badge = Badge(b);
+            if (!badge.IntersectsWith(view)) continue;
+            using var fill = new SolidBrush(Paper);
+            using var border = new Pen(Branch[b.Color]);
+            g.FillEllipse(fill, badge);
+            g.DrawEllipse(border, badge);
+            if (b.Hidden > 0) g.DrawString(b.Hidden.ToString(), smallFont, badgeText, badge, centered);
+            else g.DrawLine(border, badge.Left + 5, badge.Top + badge.Height/2, badge.Right - 5, badge.Top + badge.Height/2);
+        }
     }
 
     static RectangleF Badge(Box b)
     {
-        float w = Math.Max(20, b.Hidden.ToString().Length*8+8);
-        return new(b.Side > 0 ? b.Bounds.Right+3 : b.Bounds.Left-3-w, MidY(b)-10, w, 20);
+        float h = b.Hidden > 0 ? 20 : 15;
+        float w = b.Hidden > 0 ? Math.Max(20, b.Hidden.ToString().Length*8+8) : h;
+        return new(b.Side > 0 ? b.Bounds.Right+3 : b.Bounds.Left-3-w, MidY(b)-h/2, w, h);
     }
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        var prior = previousClick;
+        previousClick = null;
         Focus(); FinishTitle(true);
         using (var g=CreateGraphics()) LayoutIfNeeded(g);
         if (e.Button is MouseButtons.Right or MouseButtons.Middle)
         { panDown = true; Capture = true; dragged = false; pressAt = last = e.Location; return; }
         if (e.Button != MouseButtons.Left) return;
+        pressAt = e.Location;
+        pointerTraveled = false;
+        if (e.Clicks > 1 && prior == ClickTarget.Fold) { previousClick = prior; return; }
         var p = World(e.Location);
-        if (PressObject(e,p)) return;
-        foreach (var b in boxes.Values)
+        var box = BoxAt(p);
+        bool plain = ModifierKeys == Keys.None;
+        if (relationFrom is null && plain && FoldAt(p, box) is { } fold)
         {
-            if (b.Hidden > 0 && Badge(b).Contains(p)) { FoldRequested?.Invoke(b.Topic.Id); return; }
-            if (!b.Bounds.Contains(p)) continue;
-            PickTopic(b,e);
-            if (e.Clicks == 2 && imageId is null && relationFrom is null) BeginRename();
+            previousClick = ClickTarget.Fold;
+            if (e.Clicks == 1) { pressedFold = fold.Topic.Id; Capture = true; }
             return;
         }
-        PressBackground(e,p);
+        if (PressObject(e,p)) return;
+        if (box is not null)
+        {
+            bool linking = relationFrom is not null;
+            PickTopic(box,e);
+            if (!linking && plain && e.Clicks == 2 && imageId is null) BeginRename();
+            else if (!linking && plain && e.Clicks == 1 && box.Floating)
+            {
+                floatingDrag = new(box, new PointF(p.X - box.Bounds.X, p.Y - box.Bounds.Y), box.Bounds.Location, SubtreeBounds(box));
+                ShowFold(null);
+                Capture = true;
+            }
+            return;
+        }
+        if (PressBackground(e,p) && plain)
+        {
+            blankPressed = true;
+            createOnRelease = e.Clicks == 2 && prior == ClickTarget.Blank;
+            Capture = true;
+        }
     }
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (pressedFold is not null || blankPressed || floatingDrag is not null)
+        {
+            TrackTravel(e.Location);
+            MoveFloating(e.Location);
+            return;
+        }
         if (MoveObject(e.Location)) return;
-        if (!panDown) return;
+        if (!panDown)
+        {
+            if (e.Button != MouseButtons.None || editor is not null || objectEditor is not null || ModifierKeys != Keys.None ||
+                extraTopics.Any(id => id != selected) || CanSelectOnHover?.Invoke() == false) return;
+            if (invalidScene) { using var g = CreateGraphics(); LayoutIfNeeded(g); }
+            var point = World(e.Location);
+            if (ActiveCurveHandle(point) is not null || ImageHandle(point) is not null) return;
+            var box = BoxAt(point);
+            var fold = FoldAt(point, box);
+            ShowFold(fold?.Topic.Id ?? (box is { Children.Count: > 0 } ? box.Topic.Id : null));
+            if (fold is null && box is not null && (box.Topic.Id != selected || objectId is not null))
+            {
+                imageId = null; objectId = null; extraTopics.Clear();
+                Hovered?.Invoke(box.Topic.Id);
+            }
+            return;
+        }
         dragged |= Math.Abs(e.X-pressAt.X)+Math.Abs(e.Y-pressAt.Y)>4;
         if (!dragged) return;
         pan.X += e.X-last.X; pan.Y += e.Y-last.Y;
@@ -311,10 +394,43 @@ internal sealed partial class MapCanvas : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left && (pressedFold is not null || blankPressed || floatingDrag is not null))
+        {
+            TrackTravel(e.Location);
+            MoveFloating(e.Location);
+            var fold = pressedFold;
+            var drag = floatingDrag;
+            bool click = !pointerTraveled && ClientRectangle.Contains(e.Location);
+            bool create = blankPressed && click && createOnRelease;
+            if (blankPressed && click && !createOnRelease && e.Clicks == 1) previousClick = ClickTarget.Blank;
+            floatingDrag = null; pressedFold = null; blankPressed = false;
+            Capture = false;
+            if (fold is not null && click) FoldRequested?.Invoke(fold);
+            else if (create) CreateFloating?.Invoke(World(e.Location));
+            else if (drag is not null && drag.Origin != drag.Box.Bounds.Location)
+            {
+                var position = drag.Box.Bounds.Location;
+                if (Edit?.Invoke(() => drag.Box.Topic.SetPosition(position)) != true) { invalidScene = true; Invalidate(); }
+            }
+            return;
+        }
         if (e.Button==MouseButtons.Left && ReleaseObject()) return;
         if (!panDown) return;
         panDown = false; Capture = false; Cursor = Cursors.Default;
         if (!dragged && e.Button==MouseButtons.Right) ShowCanvasMenu(e);
+    }
+
+    void TrackTravel(Point point)
+    {
+        float threshold = (pressedFold != null ? 8 : floatingDrag != null ? 2 : 4) * DeviceDpi / 96f;
+        int dx = point.X - pressAt.X, dy = point.Y - pressAt.Y;
+        pointerTraveled |= (double)dx * dx + (double)dy * dy > threshold * threshold;
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        ShowFold(null);
     }
     protected override void OnMouseWheel(MouseEventArgs e)
     {

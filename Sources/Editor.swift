@@ -565,7 +565,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         syncingOutline = false
     }
 
-    private func syncOutlineSelection() {
+    private func syncOutlineSelection(reveal: Bool = true) {
         let prior = syncingOutline
         syncingOutline = true
         defer { syncingOutline = prior }
@@ -577,7 +577,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         if surface.outline.selectedRowIndexes != indexes {
             surface.outline.selectRowIndexes(indexes, byExtendingSelection: false)
         }
-        if let primary = entries.firstIndex(where: { $0.id == selectedID }) { surface.outline.scrollRowToVisible(primary) }
+        if reveal, let primary = entries.firstIndex(where: { $0.id == selectedID }) { surface.outline.scrollRowToVisible(primary) }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
@@ -768,6 +768,12 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         canvasSelectionChanged([id], primary: id)
     }
 
+    func canvasHovered(_ id: String) {
+        surface.canvas.selectedAnnotation = nil
+        selectionTip = nil
+        adoptSelection([id], primary: id, revealInOutline: false)
+    }
+
     private func seedSelection(_ id: String) {
         selectedID = id
         selectedIDs = id.isEmpty ? [] : [id]
@@ -783,7 +789,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
         adoptSelection(ids, primary: primary)
     }
 
-    private func adoptSelection(_ ids: Set<String>, primary: String?) {
+    private func adoptSelection(_ ids: Set<String>, primary: String?, revealInOutline: Bool = true) {
         let visible = ids.filter { surface.canvas.scene?.byID[$0] != nil }
         let next = primary.flatMap { visible.contains($0) ? $0 : nil }
             ?? (visible.contains(selectedID) ? selectedID : surface.canvas.scene?.nodes.first { visible.contains($0.id) }?.id)
@@ -793,7 +799,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             selectedIDs = visible
             surface.canvas.selectedID = next
             surface.canvas.selectedTopics = visible
-            syncOutlineSelection()
+            syncOutlineSelection(reveal: revealInOutline)
         }
         updateStatus()
     }

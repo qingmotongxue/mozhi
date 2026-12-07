@@ -23,6 +23,10 @@ internal static class ParityChecks
             string file=Path.Combine(output,"parity-"+format+".xmind");
             var doc=MapDocument.Open(Path.Combine(fixtures,format+"-original.xmind")); var sheet=doc.Sheets[0];
             var root=sheet.Root; var a=root.Insert("双端笔记"); var b=root.Insert("关联目标");
+            var free = root.Insert("跨端自由主题", group: "detached");
+            free.SetPosition(new PointF(-115.25f, 86.5f));
+            free.Insert("随主题拖动");
+            free.SetPosition(new PointF(-109.25f, 89.5f));
             var note=Note(); a.SetRichNote(note);
             string path=doc.ImportImage(a,Png,"image/png",1,1);
             Check(a.Image?.Width==1 && doc.ReadAsset(path,1000)!.SequenceEqual(Png),"pending image before save");
@@ -97,6 +101,9 @@ internal static class ParityChecks
         foreach (var format in new[]{"modern","legacy"})
         {
             var doc=MapDocument.Open(Path.Combine(dir,"mac-return-"+format+".xmind")); var sheet=doc.Sheets[0];
+            var free = sheet.Root.Children("detached").Single(item => item.Title == "跨端自由主题");
+            Check(free.Position == new PointF(-101.25f, 96.5f) && free.Children().Single().Title == "随主题拖动",
+                  "Mac drag position and subtree return, " + format);
             var topic=sheet.Root.Children().Single(t=>t.Title=="双端笔记"); var rich=topic.ReadRichNote();
             var expected=Note(); expected.Lines[0].Append("已复核",new(Underline:true));
             Check(expected.SameAs(rich),"Mac rich note return, "+format+" "+rich.PlainText);

@@ -107,7 +107,23 @@ internal sealed partial class EditorWindow : Form
         BuildInspector();
         Controls.Add(canvas); Controls.Add(inspector); Controls.Add(sideTabs); Controls.Add(bottom); Controls.Add(tool);
         canvas.Selected += id => SelectTopic(id,false);
+        canvas.Hovered += id => SelectTopic(id, false, revealInOutline: false);
+        canvas.CanSelectOnHover += () => ActiveForm == this && !inspector.ContainsFocus && ActiveControl is not TextBoxBase;
         canvas.FoldRequested += Toggle;
+        canvas.CreateFloating += position =>
+        {
+            if (!CommitInputs()) return;
+            Change(() =>
+            {
+                var root = Current.Root;
+                var names = root.Children("detached").Select(t => t.Title).ToHashSet();
+                int number = 1;
+                while (names.Contains($"自由主题 {number}")) number++;
+                var topic = root.Insert($"自由主题 {number}", group: "detached");
+                topic.SetPosition(new PointF(position.X - 48, position.Y - 19));
+                selected = topic.Id;
+            });
+        };
         canvas.Renamed += (id,title) => { if (Current.Find(id).Topic.Title != title) Change(()=>Current.Find(id).Topic.Title=title); };
         canvas.ZoomChanged += () => zoomLabel.Text = $"{Math.Round(canvas.Zoom*100)}%";
         var menu = new ContextMenuStrip();
@@ -235,13 +251,13 @@ internal sealed partial class EditorWindow : Form
         if (!CommitInputs()) return;
         sheetId=id; selected=Current.Root.Id; ShowDocument(true); canvas.Focus();
     }
-    void SelectTopic(string id,bool center)
+    void SelectTopic(string id,bool center,bool revealInOutline = true)
     {
         if (rebuilding || !CommitInputs()) return;
         if (center) canvas.ClearObjectSelection();
-        var row = Current.Find(id);
         if (center)
         {
+            var row = Current.Find(id);
             var ancestors = new List<Topic>();
             var sheet = Current;
             var parents = sheet.Walk().ToDictionary(x=>x.Topic.Id);
@@ -252,7 +268,7 @@ internal sealed partial class EditorWindow : Form
         selected=id; rebuilding=true;
         try
         {
-            if (treeNodes.TryGetValue(id,out var n)) { outline.SelectedNode=n; n.EnsureVisible(); }
+            if (treeNodes.TryGetValue(id,out var n)) { outline.SelectedNode=n; if (revealInOutline) n.EnsureVisible(); }
             canvas.SelectTopic(id,center); ShowDetails();
         }
         finally { rebuilding=false; }
@@ -335,7 +351,8 @@ internal sealed partial class EditorWindow : Form
     {
         if (!CommitInputs()) return;
         var topic=Current.Find(id).Topic;
-        if (topic.AllChildren().Any()) Change(()=>{ topic.Folded=!topic.Folded; selected=id; });
+        if (topic.AllChildren().Any(child => child.Group != "detached"))
+            Change(()=>{ topic.Folded=!topic.Folded; selected=id; });
     }
 
     void PickLink(bool folder)

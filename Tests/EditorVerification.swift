@@ -327,6 +327,12 @@ enum EditorVerification {
             var book = Workbook()
             let container = try XMindFile(data: Data(contentsOf: source), workbook: &book)
             let root = book.sheets[0].root
+            guard let free = root.children("detached").first(where: { $0.title == "跨端自由主题" }),
+                  let position = free["position"] as? [String: Double],
+                  position == ["x": -109.25, "y": 89.5], free.children().first?.title == "随主题拖动",
+                  book.moveToCanvas(free.id, x: -101.25, y: 96.5, in: 0) else {
+                throw Failure("Windows floating topic did not round-trip in the native editor")
+            }
             guard let topic = root.children().first(where: { $0.title == "双端笔记" }),
                   let imgPath = topic.imagePath, let bytes = container.imageData(at: imgPath),
                   let decoded = NSImage(data: bytes), decoded.size.width > 0,
@@ -1026,6 +1032,29 @@ enum EditorVerification {
             bigDocument?.history.undo()
             try expect(bigEditor.surface.canvas.scene?.relationships.isEmpty == true,
                        "Relationship-only undo updates the current map")
+            bigEditor.canvasCreatedTopic(at: CGPoint(x: 0, y: -130))
+            let freeID = bigEditor.activeTopicID
+            canvas.centerOnRoot()
+            bigEditor.window?.orderFront(nil)
+            guard let floating = canvas.scene?.byID[freeID] else { throw Failure("Large map lacks a free topic") }
+            let frame = canvas.viewport(floating.rect)
+            let grab = CGPoint(x: frame.midX, y: frame.midY)
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: grab, in: canvas))
+            canvas.displayIfNeeded()
+            var timings: [Double] = []
+            for step in 1...32 {
+                let at = CGPoint(x: grab.x + CGFloat(step) * 2, y: grab.y + 4)
+                let began = ProcessInfo.processInfo.systemUptime
+                canvas.mouseDragged(with: mouse(.leftMouseDragged, at: at, in: canvas))
+                canvas.displayIfNeeded()
+                timings.append((ProcessInfo.processInfo.systemUptime - began) * 1_000)
+                try expect(canvas.displayedTopicRect(for: freeID).map {
+                    hypot($0.midX - floating.rect.midX - CGFloat(step) * 2, $0.midY - floating.rect.midY - 4) < 0.01
+                } == true, "The free topic follows every event on a large map")
+            }
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: CGPoint(x: grab.x + 64, y: grab.y + 4), in: canvas))
+            print(String(format: "PASS: 32 native drag updates on a 3,022-topic map, median %.1f ms, p95 %.1f ms",
+                         timings.sorted()[16], timings.sorted()[30]))
         }
         bigDocument?.close()
     }
@@ -1054,6 +1083,44 @@ enum EditorVerification {
 
         settle()
         guard let detached = canvas.scene else { throw Failure("Floating layout disappeared") }
+        guard let floating = detached.byID[branchID], let child = detached.byID[childID] else {
+            throw Failure("Missing floating subtree")
+        }
+        let childPoint = canvas.viewport(child.rect)
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: CGPoint(x: childPoint.midX, y: childPoint.midY), in: canvas))
+        try expect(editor.activeTopicID == childID, "Hover selects an attached topic without a click")
+        let freeFrame = canvas.viewport(floating.rect)
+        let grab = CGPoint(x: freeFrame.midX - 5, y: freeFrame.midY + 2)
+        editor.canvasSelectionChanged([childID, branchID], primary: childID)
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: grab, in: canvas))
+        try expect(editor.activeTopicIDs == [childID, branchID], "Hover preserves a multiple selection")
+        editor.canvasSelected(childID)
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: grab, in: canvas))
+        try expect(editor.activeTopicID == branchID, "Hover selects an existing free topic")
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: grab, in: canvas))
+        let dragY: CGFloat = 3
+        for dragX: CGFloat in [4, 9, 6] {
+            let point = CGPoint(x: grab.x + dragX, y: grab.y + dragY)
+            canvas.mouseDragged(with: mouse(.leftMouseDragged, at: point, in: canvas))
+            for item in [floating, child] {
+                let expected = item.rect.offsetBy(dx: dragX / canvas.zoom, dy: dragY / canvas.zoom)
+                try expect(canvas.displayedTopicRect(for: item.id).map {
+                    hypot($0.minX - expected.minX, $0.minY - expected.minY) < 0.01
+                } == true, "Each drag event moves the full subtree, preserving the grab point")
+            }
+        }
+        try expect(document.workbook.topic(branchID, in: 0)?["position"] as? [String: Double] == firstPosition,
+                   "Pointer events only preview the move until release")
+        let drop = CGPoint(x: grab.x + 6, y: grab.y + dragY)
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: drop, in: canvas))
+        try expect(canvas.scene?.byID[branchID].map {
+            hypot($0.rect.minX - floating.rect.minX - 6 / canvas.zoom,
+                  $0.rect.minY - floating.rect.minY - dragY / canvas.zoom) < 0.01
+        } == true, "Releasing inside the original topic commits the small move at the preview position")
+        document.history.undo()
+        try expect(document.workbook.topic(branchID, in: 0)?["position"] as? [String: Double] == firstPosition,
+                   "One undo restores the floating subtree's position")
+        settle()
         let secondBlank = CGPoint(x: detached.bounds.midX + 18, y: detached.bounds.maxY + 57)
         try drag(canvas, node: branchID, to: secondBlank)
         let secondPosition = document.workbook.topic(branchID, in: 0)?["position"] as? [String: Double]
@@ -1089,6 +1156,9 @@ enum EditorVerification {
         guard let final = canvas.scene else { throw Failure("Double-click fixture missing") }
         let doublePoint = CGPoint(x: final.bounds.midX + 14, y: final.bounds.maxY + 58)
         let inView = fittedPoint(doublePoint, in: canvas)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: inView, in: canvas))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: inView, in: canvas))
+        try expect(document.workbook.sheets[0].root.children("detached").isEmpty, "One blank click creates no topic")
         canvas.mouseDown(with: mouse(.leftMouseDown, at: inView, in: canvas, clicks: 2))
         canvas.mouseUp(with: mouse(.leftMouseUp, at: inView, in: canvas, clicks: 2))
         let floatingID = editor.activeTopicID
@@ -1129,6 +1199,50 @@ enum EditorVerification {
             }
             try verifyFoldControl(editor: editor, branchID: root.id, captureAt: layout == .balanced ? folder : nil)
         }
+        let canvas = editor.surface.canvas
+        root["structureClass"] = MapLayout.balanced.rawValue
+        var overlay = newTopic("重叠的自由主题")
+        guard let rootRect = canvas.scene?.byID[root.id]?.rect else { throw Failure("Missing root rect") }
+        overlay["position"] = ["x": rootRect.maxX + 4, "y": rootRect.midY - 15]
+        root.setChildren([overlay], group: "detached")
+        document.change("外部主题覆盖折叠按钮") { workbook in
+            workbook.sheets[0]["rootTopic"] = root
+            return true
+        }
+        canvas.centerOnRoot()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        guard let scene = canvas.scene, let parent = scene.byID[root.id], let free = scene.byID[overlay.id],
+              case .branch(let anchor) = scene.foldAnchors[root.id] else { throw Failure("Missing overlapping fold control") }
+        let ends = anchor.endpoints(from: parent.rect, to: anchor.to.flatMap { scene.byID[$0]?.rect })
+        let point = CGPoint(x: (ends.start.x + ends.end.x)/2, y: (ends.start.y + ends.end.y)/2)
+        try expect(free.rect.contains(point), "The floating topic actually covers the collapse control")
+        let screen = canvas.viewport(CGRect(origin: point, size: .zero)).origin
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: screen, in: canvas))
+        try expect(canvas.visibleFoldCenter == point, "A partially covered fold control remains reachable on hover")
+        func press(_ p: CGPoint, clicks: Int = 1) {
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: p, in: canvas, clicks: clicks))
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: p, in: canvas, clicks: clicks))
+        }
+        press(screen)
+        press(screen, clicks: 2)
+        guard let badge = canvas.foldedBadgeFrame(for: root.id) else { throw Failure("Covered button did not fold") }
+        try expect(!canvas.isEditing && editor.activeTopicID == root.id && canvas.scene?.nodes.count == 2,
+                   "A second press after collapse cannot create, rename or select the overlapping free topic")
+        let badgePoint = CGPoint(x: badge.midX, y: badge.midY)
+        try expect(free.rect.contains(badgePoint), "The floating topic also covers the expansion badge")
+        press(canvas.viewport(CGRect(origin: badgePoint, size: .zero)).origin)
+        try expect(canvas.scene?.nodes.count == scene.nodes.count && editor.activeTopicID == root.id, "The badge expands through the overlap")
+        let freeRect = canvas.viewport(free.rect)
+        let freePoint = CGPoint(x: freeRect.maxX - 9, y: freeRect.midY)
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: freePoint, in: canvas))
+        try expect(editor.activeTopicID == overlay.id, "The rest of the floating topic remains selectable by hovering")
+        press(freePoint)
+        press(freePoint, clicks: 2)
+        try expect(canvas.isEditing, "Double-clicking a floating title still opens the inline editor")
+        let rootPoint = canvas.viewport(parent.rect)
+        canvas.mouseMoved(with: mouse(.mouseMoved, at: CGPoint(x: rootPoint.midX, y: rootPoint.midY), in: canvas))
+        try expect(canvas.isEditing && editor.activeTopicID == overlay.id, "Hover does not interrupt text editing")
+        canvas.finishEditing(cancel: true)
     }
 
     private static func verifyInsertedAssets(at folder: URL) throws {
@@ -1444,19 +1558,30 @@ enum EditorVerification {
         }
 
         if let folder { try capture(canvas, at: folder.appendingPathComponent("expanded-branches.png")) }
+        let collapsePoint = fittedPoint(center, in: canvas)
         click(center)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: collapsePoint, in: canvas, clicks: 2))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: collapsePoint, in: canvas, clicks: 2))
         guard let folded = canvas.scene, let topic = folded.byID[branchID] else {
             throw Failure("The folded topic disappeared")
         }
         try expect(topic.folded && topic.childCount == children.count && children.allSatisfy { folded.byID[$0] == nil } &&
-                   !folded.edges.contains(where: { $0.from == branchID }) && canvas.visibleFoldCenter == nil,
+                   !folded.edges.contains(where: { $0.from == branchID }) && canvas.visibleFoldCenter == nil &&
+                   editor.activeTopicID == branchID && Set(folded.byID.keys).isSubset(of: scene.byID.keys),
                    "One click hides every child connector, leaving the correct direct child count")
         settle()
         guard let badge = canvas.foldedBadgeFrame(for: branchID) else { throw Failure("No clickable count badge") }
         try expect(!badge.intersects(topic.rect), "The count badge is outside the collapsed topic")
         if let folder { try capture(canvas, at: folder.appendingPathComponent("collapsed-count.png")) }
-        click(CGPoint(x: badge.midX, y: badge.midY))
-        try expect(children.allSatisfy { canvas.scene?.byID[$0] != nil } && canvas.foldedBadgeFrame(for: branchID) == nil,
+        let expandPoint = fittedPoint(CGPoint(x: badge.midX, y: badge.midY), in: canvas)
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: expandPoint, in: canvas))
+        let jitter = CGPoint(x: expandPoint.x + 5, y: expandPoint.y)
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: jitter, in: canvas))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: jitter, in: canvas))
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: expandPoint, in: canvas, clicks: 2))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: expandPoint, in: canvas, clicks: 2))
+        try expect(children.allSatisfy { canvas.scene?.byID[$0] != nil } && canvas.foldedBadgeFrame(for: branchID) == nil &&
+                   canvas.scene?.nodes.count == scene.nodes.count && !canvas.isEditing && editor.activeTopicID == branchID,
                    "Clicking the count opens every child and removes the badge")
     }
 

@@ -11,6 +11,12 @@ internal sealed partial class MapCanvas
         public bool Moved;
     }
     ImageDrag? imageDrag;
+    enum ClickTarget { Blank, Fold }
+    ClickTarget? previousClick;
+    string? pressedFold, hoverFold;
+    bool blankPressed, createOnRelease, pointerTraveled;
+    sealed record FloatingDrag(Box Box, PointF Grab, PointF Origin, RectangleF InitialBounds);
+    FloatingDrag? floatingDrag;
     public event Action<Point>? MenuRequested;
     static RectangleF? ImageArea(Box b) => b.Image is { } image ? new(MidX(b)-image.Width/2,b.Bounds.Top+7,image.Width,image.Height) : null;
     static PointF Corner(RectangleF r,int x,int y) => new(x<0?r.Left:r.Right,y<0?r.Top:r.Bottom);
@@ -33,24 +39,112 @@ internal sealed partial class MapCanvas
     public string? TopicAt(Point client)
     {
         using var g=CreateGraphics(); LayoutIfNeeded(g);
-        return boxes.Values.FirstOrDefault(b=>b.Bounds.Contains(World(client)))?.Topic.Id;
+        return BoxAt(World(client))?.Topic.Id;
+    }
+
+    Box? BoxAt(PointF point)
+    {
+        Box? top = null;
+        foreach (var box in boxes.Values)
+            if (box.Bounds.Contains(point)) top = box;
+        return top;
+    }
+
+    Box? FoldAt(PointF point, Box? underPointer)
+    {
+        Box? top = null;
+        foreach (var box in boxes.Values)
+        {
+            if (box.Hidden == 0 && (box.Children.Count == 0 || (underPointer is { Floating: false } && box.Id != hoverFold))) continue;
+            if (RectangleF.Inflate(Badge(box), 4 / ScaleFactor, 4 / ScaleFactor).Contains(point)) top = box;
+        }
+        return top;
+    }
+
+    static RectangleF SubtreeBounds(Box box)
+    {
+        var area = box.Hidden > 0 ? RectangleF.Union(box.Bounds, Badge(box)) : box.Bounds;
+        foreach (var child in box.Children) area = RectangleF.Union(area, SubtreeBounds(child));
+        return area;
+    }
+
+    void MoveFloating(Point point)
+    {
+        if (floatingDrag is not { } drag || !pointerTraveled) return;
+        var cursor = World(point);
+        float x = Math.Clamp(cursor.X - drag.Grab.X, -99_999, 99_999);
+        float y = Math.Clamp(cursor.Y - drag.Grab.Y, -99_999, 99_999);
+        float dx = x - drag.Box.Bounds.X, dy = y - drag.Box.Bounds.Y;
+        if (dx == 0 && dy == 0) return;
+        var before = drag.InitialBounds;
+        before.Offset(drag.Box.Bounds.X - drag.Origin.X, drag.Box.Bounds.Y - drag.Origin.Y);
+        void Move(Box box)
+        {
+            box.Bounds.Offset(dx, dy);
+            foreach (var child in box.Children) Move(child);
+        }
+        Move(drag.Box);
+        if (arcs.Count != 0 || frames.Count != 0)
+        {
+            using var g = CreateGraphics();
+            BuildAnnotations(g);
+            Invalidate();
+        }
+        else
+        {
+            var after = before;
+            after.Offset(dx, dy);
+            InvalidateArea(RectangleF.Union(before, after));
+        }
+    }
+
+    void InvalidateArea(RectangleF world)
+    {
+        var origin = ScreenPoint(world.Location);
+        var area = new RectangleF(origin, new SizeF(world.Width * ScaleFactor, world.Height * ScaleFactor));
+        Invalidate(Rectangle.Ceiling(RectangleF.Inflate(area, 8, 8)));
+    }
+
+    void ShowFold(string? id)
+    {
+        if (id == hoverFold) return;
+        if (hoverFold is not null && boxes.TryGetValue(hoverFold, out var old)) InvalidateArea(Badge(old));
+        hoverFold = id;
+        if (id is not null && boxes.TryGetValue(id, out var next)) InvalidateArea(Badge(next));
+    }
+
+    (Box Box, RectangleF Area, int X, int Y)? ImageHandle(PointF point)
+    {
+        if (imageId is null || !boxes.TryGetValue(imageId, out var box) || ImageArea(box) is not { } area) return null;
+        for (int x = -1; x <= 1; x += 2)
+            for (int y = -1; y <= 1; y += 2)
+                if (Near(point, Corner(area, x, y))) return (box, area, x, y);
+        return null;
+    }
+
+    (Arc Arc, int Handle)? ActiveCurveHandle(PointF point)
+    {
+        if (objectId is null || arcs.FirstOrDefault(a => a.Item.Id == objectId) is not { } arc) return null;
+        if (Near(point, arc.Curve.First)) return (arc, 1);
+        if (Near(point, arc.Curve.Second)) return (arc, 2);
+        return null;
     }
 
     bool PressObject(MouseEventArgs e,PointF p)
     {
         if (relationFrom is not null || (ModifierKeys & (Keys.Control|Keys.Shift))!=0) return false;
-        if (imageId is not null && boxes.TryGetValue(imageId,out var b) && ImageArea(b) is { } area)
-            foreach (int x in new[]{-1,1}) foreach (int y in new[]{-1,1})
-                if (Near(p,Corner(area,x,y)))
-                {
-                    imageDrag=new(imageId,area.Size,b.TextSize,e.Location,ScreenPoint(Corner(area,-x,-y)),x,y,ScaleFactor,pan);
-                    Cursor=x==y?Cursors.SizeNWSE:Cursors.SizeNESW; Capture=true; return true;
-                }
-        var active=arcs.FirstOrDefault(a=>a.Item.Id==objectId);
-        if (active is not null)
+        if (ImageHandle(p) is { } image)
         {
-            int handle=Near(p,active.Curve.First)?1:Near(p,active.Curve.Second)?2:0;
-            if (handle!=0) { BeginCurveDrag(active,handle,e.Location); return true; }
+            imageDrag = new(image.Box.Id, image.Area.Size, image.Box.TextSize, e.Location,
+                ScreenPoint(Corner(image.Area, -image.X, -image.Y)), image.X, image.Y, ScaleFactor, pan);
+            Cursor = image.X == image.Y ? Cursors.SizeNWSE : Cursors.SizeNESW;
+            Capture = true;
+            return true;
+        }
+        if (ActiveCurveHandle(p) is { } handle)
+        {
+            BeginCurveDrag(handle.Arc, handle.Handle, e.Location);
+            return true;
         }
         foreach (var arc in arcs.AsEnumerable().Reverse())
         {
@@ -65,13 +159,14 @@ internal sealed partial class MapCanvas
     }
     void BeginCurveDrag(Arc a,int handle,Point start)
     { curveDrag=new(a.Item.Id,handle,start,a.Curve.Handles); Capture=true; Cursor=Cursors.SizeAll; }
-    void PressBackground(MouseEventArgs e,PointF p)
+    bool PressBackground(MouseEventArgs e,PointF p)
     {
-        if (relationFrom is not null) { CancelGesture(); return; }
+        if (relationFrom is not null) { CancelGesture(); return false; }
         var hit=frames.FirstOrDefault(f=>RectangleF.Inflate(f.Area,HitRadius,HitRadius).Contains(p) || f.Label.Contains(p));
-        if (hit is null) { ClearObjectSelection(); return; }
+        if (hit is null) { ClearObjectSelection(); return true; }
         SelectAnnotation(hit.Item.Id);
         if (e.Clicks>1) RenameObject();
+        return false;
     }
     bool MoveObject(Point point)
     {
@@ -130,18 +225,20 @@ internal sealed partial class MapCanvas
     {
         if (imageDrag is { } image) { pan=image.Pan; zoom=image.Scale*96f/DeviceDpi; ZoomChanged?.Invoke(); }
         curveDrag=null; imageDrag=null; relationFrom=null; invalidScene=true;
+        floatingDrag=null; pressedFold=null; blankPressed=false; pointerTraveled=false;
         if (!panDown) Capture=false;
         Cursor=Cursors.Default; Invalidate();
     }
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
-        if (!Capture && (curveDrag is not null || imageDrag is not null)) CancelGesture();
+        if (!Capture && (curveDrag is not null || imageDrag is not null || floatingDrag is not null || pressedFold is not null || blankPressed))
+            CancelGesture();
     }
     void ShowCanvasMenu(MouseEventArgs e)
     {
         var p=World(e.Location);
-        var b=boxes.Values.FirstOrDefault(b=>b.Bounds.Contains(p));
+        var b=BoxAt(p);
         if (b is not null)
         {
             if (objectId is not null || !SelectedTopics().Contains(b.Topic.Id)) PickTopic(b,e);

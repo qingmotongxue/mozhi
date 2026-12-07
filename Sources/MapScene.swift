@@ -189,7 +189,7 @@ struct MapScene {
         static let labelOverlap: CGFloat = 1
 
         let selection: CanvasAnnotation
-        let rect: CGRect
+        var rect: CGRect
         let title: String
         let color: Int
         let label: AnnotationLabel
@@ -209,7 +209,7 @@ struct MapScene {
     }
 
     struct SummaryBracket {
-        let area: CGRect
+        var area: CGRect
         let ownerID: String
         let topicID: String
         let direction: Direction

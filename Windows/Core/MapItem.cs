@@ -1,3 +1,5 @@
+using System.Drawing;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
 
@@ -87,6 +89,39 @@ public sealed partial class Topic : MapItem
     internal Topic(JsonObject obj) : base(obj) { }
     internal Topic(XElement elem) : base(elem) { }
     public bool Folded { get => Attribute("branch") == "folded"; set => SetAttribute("branch", value ? "folded" : null); }
+    public PointF? Position
+    {
+        get
+        {
+            var json = Json?["position"] as JsonObject;
+            var xml = Child(Xml, "position");
+            string? Read(string axis) => json?[axis]?.ToString() ?? (string?)xml?.Attribute(Svg + axis) ?? (string?)xml?.Attribute(axis);
+            return float.TryParse(Read("x"), CultureInfo.InvariantCulture, out var x) &&
+                   float.TryParse(Read("y"), CultureInfo.InvariantCulture, out var y) &&
+                   Math.Abs(x) < 100_000 && Math.Abs(y) < 100_000 ? new PointF(x, y) : null;
+        }
+    }
+
+    public void SetPosition(PointF point)
+    {
+        if (!(Math.Abs(point.X) < 100_000 && Math.Abs(point.Y) < 100_000))
+            throw new InvalidDataException("自由主题的位置超出画布范围。");
+        if (Json is not null)
+        {
+            if (Json["position"] is not JsonObject position) Json["position"] = position = new();
+            position["x"] = point.X;
+            position["y"] = point.Y;
+        }
+        else
+        {
+            var position = Ensure(Xml!, "position");
+            var root = Xml!.Document!.Root!;
+            if (root.GetPrefixOfNamespace(Svg) is null) root.SetAttributeValue(XNamespace.Xmlns + "svg", Svg.NamespaceName);
+            position.SetAttributeValue(Svg + "x", point.X.ToString("R", CultureInfo.InvariantCulture));
+            position.SetAttributeValue(Svg + "y", point.Y.ToString("R", CultureInfo.InvariantCulture));
+        }
+    }
+
     public string Layout { get => Attribute("structureClass"); set => SetAttribute("structureClass", value); }
     public int RightCount(int count) => int.TryParse(Attribute("mozhiRightTopicCount"), out var n) ? Math.Clamp(n, 0, count) : (count + 1) / 2;
     public string Link { get => Attribute("href"); set => SetAttribute("href", string.IsNullOrEmpty(value) ? null : value); }

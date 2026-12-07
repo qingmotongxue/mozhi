@@ -70,6 +70,7 @@ internal sealed partial class MapCanvas
             return area;
         }
         if (root is not null) Collect(root);
+        foreach (var floating in floatingRoots) Collect(floating);
         if (imageId is not null && (!boxes.TryGetValue(imageId,out var owner) || owner.Image is null)) imageId=null;
         if (sheet is null) return;
         foreach (var rel in sheet.Relationships)

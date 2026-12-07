@@ -12,6 +12,7 @@ enum MapAction {
 
 protocol MapCanvasDelegate: AnyObject {
     func canvasSelected(_ id: String)
+    func canvasHovered(_ id: String)
     func canvasSelectionChanged(_ ids: Set<String>, primary: String?)
     func canvasAnnotationChanged(_ annotation: CanvasAnnotation?)
     func canvasEditAnnotation(_ annotation: CanvasAnnotation)
@@ -111,9 +112,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private enum BackgroundClick {
         case clear
         case annotation(CanvasAnnotation, edit: Bool)
-        case fold(String)
         case newTopic
     }
+
+    private enum PreviousClick { case blank, fold }
 
     private struct Marquee {
         let initial: Set<String>
@@ -249,7 +251,9 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             for id in oldValue.symmetricDifference(selectedTopics) { invalidateTopic(id) }
         }
     }
-    var selectedAnnotation: CanvasAnnotation? { didSet { needsDisplay = true } }
+    var selectedAnnotation: CanvasAnnotation? {
+        didSet { if oldValue != selectedAnnotation { needsDisplay = true } }
+    }
     private(set) var selectedImageID: String? {
         didSet {
             guard oldValue != selectedImageID else { return }
@@ -269,6 +273,9 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private var exportMode = false
     private var tracking: NSTrackingArea?
     private var foldControl: FoldControl?
+    private var foldTargets: [FoldControl] = []
+    private var pressedFold: String?
+    private var previousClick: PreviousClick?
     private var fileDropTopic: String? {
         didSet {
             guard oldValue != fileDropTopic else { return }
@@ -278,6 +285,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
     #if MOZHI_VERIFY
     var visibleFoldCenter: CGPoint? { foldControl?.center }
+    func displayedTopicRect(for id: String) -> CGRect? { scene?.byID[id].map(presentationRect) }
     func displayedImageFrame(for id: String) -> CGRect? {
         guard let node = scene?.byID[id] else { return nil }
         return node.at(presentationRect(node)).imageRect.map(viewport)
@@ -302,6 +310,8 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private var dragCursor: CGPoint?
     private var dragOffset = CGPoint.zero
     private var draggedNodes: Set<String> = []
+    private var floatingOffset: CGPoint?
+    private var floatingDamage: CGRect?
     private var permissions: [Insertion: Bool] = [:]
     private var dropGuide: DropGuide?
     private var lastHint: String?
@@ -366,10 +376,12 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     func replaceScene(_ next: MapScene, animated: Bool) {
+        if scene?.rootID != next.rootID { previousClick = nil; cancelDrag() }
         if imageResize != nil { cancelDrag() }
         defer {
             committedScene = next
             draftScene = nil
+            foldTargets = next.nodes.compactMap { makeFoldControl(for: $0, in: next) }
             if let selectedImageID, next.byID[selectedImageID]?.imageRect == nil { clearImageSelection() }
             foldControl = nil
             releaseRects.removeAll(keepingCapacity: true)
@@ -513,7 +525,8 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             if autoPanning {
                 origin.x += velocity.x * elapsed
                 origin.y += velocity.y * elapsed
-                updateGuide(at: dragCursor)
+                updateTopicDrag(at: dragCursor)
+                needsDisplay = true
             }
         }
         if viewportMotion == nil, layoutMotion == nil, !autoPanning {
@@ -524,6 +537,14 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func presentationRect(_ node: MapScene.Node) -> CGRect {
+        let rect = layoutRect(node)
+        if let offset = floatingOffset, draggedNodes.contains(node.id) {
+            return rect.offsetBy(dx: offset.x, dy: offset.y)
+        }
+        return rect
+    }
+
+    private func layoutRect(_ node: MapScene.Node) -> CGRect {
         guard let old = layoutMotion?.beginsAt[node.id] else { return node.rect }
         let new = node.rect, t = layoutProgress
         return CGRect(x: old.minX + (new.minX - old.minX) * t, y: old.minY + (new.minY - old.minY) * t,
@@ -916,23 +937,29 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         let worldRect = CGRect(origin: world(dirtyRect.origin),
                                size: CGSize(width: dirtyRect.width / zoom, height: dirtyRect.height / zoom))
             .insetBy(dx: -30, dy: -30)
-        for boundary in scene.boundaries where worldRect.intersects(boundary.rect.union(boundary.titleRect)) {
-            drawBoundary(boundary)
+        for var boundary in scene.boundaries {
+            if let offset = floatingOffset, case .boundary(_, let owner) = boundary.selection, draggedNodes.contains(owner) {
+                boundary.rect = boundary.rect.offsetBy(dx: offset.x, dy: offset.y)
+            }
+            if worldRect.intersects(boundary.rect.union(boundary.titleRect)) { drawBoundary(boundary) }
         }
         for edge in scene.edges {
             guard let parent = scene.byID[edge.from] else { continue }
             let child = edge.to.flatMap { scene.byID[$0] }
             let line = branchLine(edge, parent: parent, child: child)
             guard line.bounds.insetBy(dx: -2, dy: -2).intersects(worldRect) else { continue }
-            let moving = draggedNodes.contains(parent.id) || child.map { draggedNodes.contains($0.id) } == true
+            let moving = floatingOffset == nil && (draggedNodes.contains(parent.id) || child.map { draggedNodes.contains($0.id) } == true)
             cg.setAlpha(moving ? 0.29 : 1)
             drawBranchLine(line, color: child?.color ?? parent.color, major: parent.depth == 0, in: cg)
         }
         cg.setAlpha(1)
-        for bracket in scene.summaryBrackets {
-            guard let topic = scene.byID[bracket.topicID],
-                  bracket.area.union(topic.rect).intersects(worldRect) else { continue }
-            drawSummaryBracket(bracket, at: presentationRect(topic))
+        for var bracket in scene.summaryBrackets {
+            guard let topic = scene.byID[bracket.topicID] else { continue }
+            let target = presentationRect(topic)
+            if let offset = floatingOffset, draggedNodes.contains(bracket.ownerID) {
+                bracket.area = bracket.area.offsetBy(dx: offset.x, dy: offset.y)
+            }
+            if bracket.area.union(target).intersects(worldRect) { drawSummaryBracket(bracket, at: target) }
         }
         var activeCurve: RelationshipCurve?
         for relationship in scene.relationships {
@@ -942,28 +969,36 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
                                            edited: curveDrag?.id == relationship.id ? curveDrag?.preview : nil)
             let selected = !exportMode && selectedAnnotation == .relationship(relationship.id)
             guard curve.path.controlPointBounds.insetBy(dx: -33, dy: -33).intersects(worldRect) || selected else { continue }
-            cg.setAlpha(draggedNodes.contains(from.id) || draggedNodes.contains(to.id) ? 0.29 : 1)
+            cg.setAlpha(floatingOffset == nil && (draggedNodes.contains(from.id) || draggedNodes.contains(to.id)) ? 0.29 : 1)
             drawRelationship(relationship, curve: curve, selected: selected)
             if selected { activeCurve = curve }
         }
+        var badges: [(Int, CGRect, Int)] = []
+        var frontNodes: [MapScene.Node] = []
         for node in scene.nodes {
             let rect = presentationRect(node)
             let count = !exportMode && node.folded ? node.childCount : 0
             let badge = count > 0 ? foldedBadgeFrame(for: node, direction: scene.foldDirection(for: node), count: count) : .null
             let showsTopic = worldRect.intersects(node.at(rect).occupiedRect), showsBadge = worldRect.intersects(badge)
             guard showsTopic || showsBadge else { continue }
-            cg.setAlpha(draggedNodes.contains(node.id) ? 0.27 : 1)
-            if showsTopic { drawNode(node.at(rect)) }
-            if showsBadge { drawFoldedBadge(count, in: badge, color: node.color) }
+            cg.setAlpha(floatingOffset == nil && draggedNodes.contains(node.id) ? 0.27 : 1)
+            if showsTopic {
+                let displayed = node.at(rect)
+                if floatingOffset != nil && draggedNodes.contains(node.id) { frontNodes.append(displayed) }
+                else { drawNode(displayed) }
+            }
+            if showsBadge { badges.append((count, badge, node.color)) }
         }
         cg.setAlpha(1)
+        for node in frontNodes { drawNode(node) }
         if !exportMode, let foldControl { drawFold(foldControl) }
+        for (count, rect, color) in badges { drawFoldedBadge(count, in: rect, color: color) }
         if let activeCurve { drawRelationshipHandles(activeCurve) }
         if !exportMode, let curve = previewCurve(for: linkDraft) {
             drawRelationship([:], curve: curve, selected: false)
         }
         if let movingID, let dragCursor, let original = scene.byID[movingID], !draggedNodes.isEmpty {
-            drawDragPreview(original, pointer: world(dragCursor), scene: scene, cg: cg)
+            if floatingOffset == nil { drawDragPreview(original, pointer: world(dragCursor), scene: scene, cg: cg) }
             if case .insert(let insertion) = dropGuide, let target = scene.byID[insertion.target] {
                 drawDrop(target.at(presentationRect(target)), insertion: insertion)
             }
@@ -1330,7 +1365,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             let count = node.childCount
             guard count > 0 else { return false }
             let frame = foldedBadgeFrame(for: node, direction: scene.foldDirection(for: node), count: count)
-            return frame.insetBy(dx: -2 / zoom, dy: -2 / zoom).contains(point)
+            return frame.insetBy(dx: -4 / zoom, dy: -4 / zoom).contains(point)
         }?.id
     }
 
@@ -1367,7 +1402,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func dragTranslation(for node: MapScene.Node, pointer: CGPoint) -> CGPoint {
-        let previous = presentationRect(node)
+        let previous = layoutRect(node)
         return CGPoint(x: pointer.x - dragOffset.x - previous.minX, y: pointer.y - dragOffset.y - previous.minY)
     }
 
@@ -1529,6 +1564,16 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         delegate?.canvasAnnotationChanged(annotation)
     }
 
+    private func selectedCurveHandle(at point: CGPoint) -> (id: String, curve: RelationshipCurve, part: CurvePart)? {
+        guard case .relationship(let id) = selectedAnnotation, let scene,
+              let record = scene.relationships.first(where: { $0.id == id }), let curve = curve(for: record, in: scene) else { return nil }
+        let radius = 10 / zoom
+        for (handle, part) in [(curve.first, CurvePart.first), (curve.second, .second)] {
+            if hypot(point.x - handle.x, point.y - handle.y) <= radius { return (id, curve, part) }
+        }
+        return nil
+    }
+
     private func beginCurveDrag(id: String, curve: RelationshipCurve, part: CurvePart, at point: CGPoint, editOnClick: Bool = false) {
         chooseAnnotation(.relationship(id))
         curveDrag = CurveDrag(id: id, part: part, from: point, original: curve.controls, preview: curve.controls,
@@ -1584,11 +1629,19 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         if let control { setNeedsDisplay(viewport(foldFrame(control)).insetBy(dx: -2, dy: -2)) }
     }
 
-    private func foldControl(at point: CGPoint) -> FoldControl? {
-        guard !isLinking, layoutMotion == nil, let scene, hit(point) == nil else { return nil }
-        if let foldControl, foldFrame(foldControl).insetBy(dx: -2 / zoom, dy: -2 / zoom).contains(point) {
+    private func foldHitFrame(_ control: FoldControl) -> CGRect {
+        foldFrame(control).insetBy(dx: -5 / zoom, dy: -5 / zoom)
+    }
+
+    private func foldControl(at point: CGPoint, over node: MapScene.Node?) -> FoldControl? {
+        guard !isLinking, let scene else { return nil }
+        if let foldControl, foldHitFrame(foldControl).contains(point) {
             return foldControl
         }
+        guard layoutMotion == nil else { return nil }
+        if node == nil || (node?.parent == nil && node?.depth == 1),
+           let near = foldTargets.reversed().first(where: { foldHitFrame($0).contains(point) }) { return near }
+        guard node == nil else { return nil }
         let radius = 5 / zoom
         for edge in scene.edges.reversed() {
             guard let parent = scene.byID[edge.from] else { continue }
@@ -1615,11 +1668,12 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         switch scene.foldAnchors[parent.id] {
         case .branch(let edge):
             let child = edge.to.flatMap { scene.byID[$0] }
-            let line = branchLine(edge, parent: parent, child: child)
+            let ends = edge.endpoints(from: parent.rect, to: child?.rect)
+            let line = BranchLine(start: ends.start, end: ends.end, direction: edge.direction)
             return FoldControl(parent: parent.id, center: line.center, color: child?.color ?? parent.color)
         case .summary(let bracket):
             guard let topic = scene.byID[bracket.topicID] else { return nil }
-            let ends = bracket.connector(to: presentationRect(topic))
+            let ends = bracket.connector(to: topic.rect)
             let line = BranchLine(start: ends.start, end: ends.end, direction: bracket.direction)
             return FoldControl(parent: parent.id, center: line.center, color: bracket.color)
         case nil: return nil
@@ -1643,6 +1697,42 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func beginTopicDrag(_ node: MapScene.Node) {
+        recordDrag(of: node.topic)
+        guard node.parent == nil, let scene else { return }
+        floatingOffset = .zero
+        // Links to another branch can span the canvas. For unannotated drags, only repaint the moving subtree.
+        guard scene.relationships.allSatisfy({ link in
+            !["end1Id", "end2Id"].contains { key in (link[key] as? String).map(draggedNodes.contains) == true }
+        }), !scene.boundaries.contains(where: { boundary in
+            if case .boundary(_, let owner) = boundary.selection { return draggedNodes.contains(owner) }
+            return false
+        }), !scene.summaryBrackets.contains(where: { draggedNodes.contains($0.ownerID) }) else { return }
+        var area = CGRect.null
+        for id in draggedNodes {
+            guard let item = scene.byID[id] else { continue }
+            area = area.union(item.at(layoutRect(item)).occupiedRect)
+            if item.folded && item.childCount > 0 {
+                area = area.union(foldedBadgeFrame(for: item, direction: scene.foldDirection(for: item), count: item.childCount))
+            }
+        }
+        floatingDamage = area.insetBy(dx: -8 / zoom, dy: -8 / zoom)
+    }
+
+    private func updateTopicDrag(at point: CGPoint) {
+        guard let movingID, let node = scene?.byID[movingID] else { return }
+        let oldOffset = floatingOffset, oldGuide = dropGuide
+        dragCursor = point
+        if floatingOffset != nil { floatingOffset = dragTranslation(for: node, pointer: world(point)) }
+        updateGuide(at: point)
+        if case .insert = oldGuide { needsDisplay = true }
+        else if case .insert = dropGuide { needsDisplay = true }
+        else if let area = floatingDamage, let oldOffset, let floatingOffset {
+            setNeedsDisplay(viewport(area.offsetBy(dx: oldOffset.x, dy: oldOffset.y)))
+            setNeedsDisplay(viewport(area.offsetBy(dx: floatingOffset.x, dy: floatingOffset.y)))
+        } else { needsDisplay = true }
+    }
+
     private func hint(_ newValue: String?) {
         guard newValue != lastHint else { return }
         lastHint = newValue
@@ -1660,7 +1750,6 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         dropGuide = nil
         guard let movingID, let scene, bounds.contains(current) else {
             hint("释放到画布内以移动主题")
-            needsDisplay = true
             return
         }
         let point = world(current)
@@ -1668,10 +1757,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         var nearest: (Insertion, CGFloat)?
         var blocked = false
         for node in scene.nodes.reversed() {
-            let rect = presentationRect(node)
+            let rect = layoutRect(node)
             let inside = rect.contains(point)
             if draggedNodes.contains(node.id) {
-                if inside { blocked = true }
+                if inside && floatingOffset == nil { blocked = true }
                 continue
             }
             let vertical = node.direction.isVertical
@@ -1717,15 +1806,12 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             case .after: hint("插入到「\(title)」\(target.direction.isVertical ? "右边" : "后面")")
             }
         } else if !blocked, let original = scene.byID[movingID] {
-            let rect = presentationRect(original)
-            let delta = dragTranslation(for: original, pointer: point)
-            let position = CGPoint(x: rect.minX + delta.x, y: rect.minY + delta.y)
+            let position = CGPoint(x: point.x - dragOffset.x, y: point.y - dragOffset.y)
             dropGuide = .float(position)
             hint(original.parent == nil ? "移动自由主题" : "松手后放为自由主题")
         } else {
             hint("移到其他主题旁边，或拖到空白处")
         }
-        needsDisplay = true
     }
 
     private func cancelDrag() {
@@ -1737,6 +1823,9 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         rightPan = nil
         dragCursor = nil
         movingID = nil
+        pressedFold = nil
+        floatingOffset = nil
+        floatingDamage = nil
         draggedNodes.removeAll(keepingCapacity: true)
         permissions.removeAll(keepingCapacity: true)
         dropGuide = nil
@@ -1751,8 +1840,18 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     override func mouseMoved(with event: NSEvent) {
         let point = world(local(event))
         if relationStart != nil { updateLinkDraft(at: point) }
-        setImageResizeCursor(holdingSpace ? nil : imageResizeHandle(at: point)?.corner)
-        setFoldControl(foldControl(at: point))
+        let handle = holdingSpace ? nil : imageResizeHandle(at: point)
+        setImageResizeCursor(handle?.corner)
+        guard start == nil, rightPan == nil, !isEditing, !holdingSpace, !isLinking else { return }
+        let node = hit(point)
+        let badge = foldedTopic(at: point)
+        let control = badge == nil ? foldControl(at: point, over: node) : nil
+        setFoldControl(control)
+        guard let node, node.id != selectedID, handle == nil, selectedTopics.count <= 1,
+              event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty,
+              !(window?.firstResponder is NSTextView), control == nil, badge == nil,
+              selectedCurveHandle(at: point) == nil else { return }
+        delegate?.canvasHovered(node.id)
     }
 
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
@@ -1789,6 +1888,8 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let prior = previousClick
+        previousClick = nil
         finishEditing()
         window?.makeFirstResponder(self)
         viewportMotion = nil
@@ -1799,9 +1900,17 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         didDrag = false
         initialOrigin = origin
         if holdingSpace { spacePanned = true; return }
+        // AppKit keeps counting clicks even when folding moves or removes the original target.
+        if event.clickCount > 1, prior == .fold {
+            previousClick = .fold
+            start = nil
+            return
+        }
         let additive = !event.modifierFlags.intersection([.shift, .command]).isEmpty
+        let plainClick = event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty
+        let node = hit(worldPoint)
         if isLinking {
-            if !additive, let node = hit(worldPoint) {
+            if !additive, let node {
                 if relationStart == nil { chooseLinkTopic(node.id) }
                 draftPress = true
                 if node.id != relationStart { updateLinkDraft(at: worldPoint) }
@@ -1809,9 +1918,14 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             }
             endLinking()
         }
-        if !additive, event.clickCount == 1, let id = foldedTopic(at: worldPoint) {
-            marquee = Marquee(initial: selectedTopics, click: .fold(id), topics: selectedTopics)
-            return
+        if !additive {
+            let control = foldControl(at: worldPoint, over: node)
+            let id = foldedTopic(at: worldPoint) ?? control.flatMap { foldHitFrame($0).contains(worldPoint) ? $0.parent : nil }
+            if let id {
+                previousClick = .fold
+                if event.clickCount == 1 { pressedFold = id } else { start = nil }
+                return
+            }
         }
         if !additive, event.clickCount == 1, let handle = imageResizeHandle(at: worldPoint) {
             let anchor = handle.corner.opposite.point(in: viewport(handle.frame))
@@ -1819,24 +1933,20 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             setImageResizeCursor(handle.corner)
             return
         }
-        if case .relationship(let id) = selectedAnnotation, let scene,
-           let record = scene.relationships.first(where: { $0.id == id }), let link = curve(for: record, in: scene) {
-            let radius = 10 / zoom
-            if hypot(worldPoint.x - link.first.x, worldPoint.y - link.first.y) <= radius {
-                beginCurveDrag(id: id, curve: link, part: .first, at: worldPoint)
-                return
-            }
-            if hypot(worldPoint.x - link.second.x, worldPoint.y - link.second.y) <= radius {
-                beginCurveDrag(id: id, curve: link, part: .second, at: worldPoint)
-                return
-            }
+        if let handle = selectedCurveHandle(at: worldPoint) {
+            beginCurveDrag(id: handle.id, curve: handle.curve, part: handle.part, at: worldPoint)
+            return
         }
-        if let node = hit(worldPoint) {
+        if let node {
             if !additive, node.at(presentationRect(node)).imageRect?.contains(worldPoint) == true {
                 delegate?.canvasSelected(node.id)
                 selectedImageID = node.id
                 setFoldControl(nil)
-                start = nil
+                if event.clickCount == 1, node.depth > 0, node.parent == nil {
+                    movingID = node.id
+                    let rect = presentationRect(node)
+                    dragOffset = CGPoint(x: worldPoint.x - rect.minX, y: worldPoint.y - rect.minY)
+                } else { start = nil }
                 return
             }
             if !additive, event.clickCount == 1 {
@@ -1870,10 +1980,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             } else { start = nil }
         } else {
             let click: BackgroundClick
-            if !additive, event.clickCount == 1, let control = foldControl(at: worldPoint),
-               foldFrame(control).insetBy(dx: -2 / zoom, dy: -2 / zoom).contains(worldPoint) {
-                click = .fold(control.parent)
-            } else if let (id, curve) = hitCurve(worldPoint) {
+            if let (id, curve) = hitCurve(worldPoint) {
                 let wantsName = scene?.relationships.first { $0.id == id }.map { record in
                     record.title.isEmpty && relationLabel(record, curve: curve)?.rect.contains(worldPoint) == true
                 } ?? false
@@ -1887,7 +1994,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
                 let wantsName = boundary.title.isEmpty && selectedAnnotation == boundary.selection && boundary.titleRect.contains(worldPoint)
                 click = .annotation(boundary.selection, edit: !additive && (wantsName || event.clickCount == 2))
             } else {
-                click = event.clickCount == 2 ? .newTopic : .clear
+                click = plainClick && event.clickCount == 2 && prior == .blank ? .newTopic : .clear
             }
             let base = additive ? selectedTopics : []
             marquee = Marquee(initial: base, click: click, topics: base)
@@ -1898,7 +2005,11 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         guard let start else { return }
         let current = local(event)
         let dx = current.x - start.x, dy = current.y - start.y
-        let threshold: CGFloat = imageResize == nil ? 4 : 2
+        if pressedFold != nil {
+            if hypot(dx, dy) > 8 { didDrag = true }
+            return
+        }
+        let threshold: CGFloat = movingID != nil || imageResize != nil ? 2 : 4
         guard didDrag || hypot(dx, dy) > threshold else { return }
         didDrag = true
         setFoldControl(nil)
@@ -1915,10 +2026,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             updateMarquee(from: start, to: current)
             NSCursor.crosshair.set()
         } else if let movingID, let node = scene?.byID[movingID] {
-            if draggedNodes.isEmpty { recordDrag(of: node.topic) }
-            dragCursor = current
-            updateGuide(at: current)
+            if draggedNodes.isEmpty { beginTopicDrag(node) }
+            updateTopicDrag(at: current)
             if edgePanVelocity(at: current) != .zero { startFrames() }
+            return
         } else {
             origin = CGPoint(x: initialOrigin.x + dx, y: initialOrigin.y + dy)
             NSCursor.closedHand.set()
@@ -1929,7 +2040,14 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     override func mouseUp(with event: NSEvent) {
         let pointer = local(event)
         let traveled = didDrag || start.map { hypot(pointer.x - $0.x, pointer.y - $0.y) > 4 } == true
-        if imageResize != nil {
+        if let id = pressedFold, let start {
+            let activate = !didDrag && hypot(pointer.x - start.x, pointer.y - start.y) <= 8
+            cancelDrag()
+            if activate {
+                delegate?.canvasSelected(id)
+                delegate?.canvasPerformed(.fold)
+            }
+        } else if imageResize != nil {
             if traveled { updateImageResize(to: pointer) }
             finishImageResize(commit: traveled)
             cancelDrag()
@@ -1958,25 +2076,25 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
                 cancelDrag()
                 switch selection.click {
                 case .clear:
+                    if event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty {
+                        previousClick = .blank
+                    }
                     delegate?.canvasSelectionChanged(selection.initial, primary: nil)
                 case .annotation(let annotation, let edit):
                     chooseAnnotation(annotation)
                     if edit { delegate?.canvasEditAnnotation(annotation) }
-                case .fold(let id):
-                    delegate?.canvasSelected(id)
-                    delegate?.canvasPerformed(.fold)
                 case .newTopic:
                     delegate?.canvasCreatedTopic(at: world(pointer))
                 }
             }
         } else if didDrag, let movingID, let scene, let source = scene.byID[movingID] {
-            updateGuide(at: pointer)
+            updateTopicDrag(at: pointer)
             let destination = dropGuide
             if destination != nil && motionAllowed && scene.nodes.count <= 500 {
                 let delta = dragTranslation(for: source, pointer: world(pointer))
                 for id in draggedNodes {
                     if let node = scene.byID[id] {
-                        releaseRects[id] = presentationRect(node).offsetBy(dx: delta.x, dy: delta.y)
+                        releaseRects[id] = layoutRect(node).offsetBy(dx: delta.x, dy: delta.y)
                     }
                 }
             }
@@ -1996,6 +2114,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        previousClick = nil
         viewportMotion = nil
         cancelDrag()
         rightPan = RightPan(start: local(event), origin: origin)
@@ -2081,6 +2200,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        previousClick = nil
         if event.modifierFlags.contains(.command) { super.keyDown(with: event); return }
         if let selectedAnnotation, [36, 76, 120].contains(event.keyCode) {
             delegate?.canvasEditAnnotation(selectedAnnotation)
