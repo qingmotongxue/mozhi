@@ -40,6 +40,15 @@ public class MapItem
     }
 
     public string Id => Attribute("id");
+    internal (int First, int Last)? TopicRange
+    {
+        get
+        {
+            var pair = Attribute("range").Trim('(', ')').Split(',');
+            return pair.Length == 2 && int.TryParse(pair[0], out int first) && int.TryParse(pair[1], out int last) &&
+                   first >= 0 && last >= first ? (first, last) : null;
+        }
+    }
     public string Title
     {
         get => Json is null ? Child(Xml, "title")?.Value ?? "" : Json["title"]?.ToString() ?? "";
@@ -123,7 +132,20 @@ public sealed partial class Topic : MapItem
     }
 
     public string Layout { get => Attribute("structureClass"); set => SetAttribute("structureClass", value); }
+    public bool BalancedLayout => Layout is not ("org.xmind.ui.logic.left" or "org.xmind.ui.logic.right" or "org.xmind.ui.org-chart.down"
+        or "org.xmind.ui.timeline.horizontal" or "org.xmind.ui.timeline.horizontal.up" or "org.xmind.ui.timeline.horizontal.down");
     public int RightCount(int count) => int.TryParse(Attribute("mozhiRightTopicCount"), out var n) ? Math.Clamp(n, 0, count) : (count + 1) / 2;
+    internal void SetRightCount(int count)
+    {
+        if (count == (Children().Count + 1) / 2) SetAttribute("mozhiRightTopicCount", null);
+        else if (Json is not null) Json["mozhiRightTopicCount"] = count;
+        else SetAttribute("mozhiRightTopicCount", count.ToString(CultureInfo.InvariantCulture));
+    }
+    internal void ClearPosition()
+    {
+        if (Json is not null) Json.Remove("position");
+        else Child(Xml, "position")?.Remove();
+    }
     public string Link { get => Attribute("href"); set => SetAttribute("href", string.IsNullOrEmpty(value) ? null : value); }
     public static string? EmbeddedPath(string? link)
     {
@@ -253,25 +275,29 @@ public sealed partial class Topic : MapItem
 
     public Topic Insert(string title, Topic? after = null, string group = "attached")
     {
+        var item = Json is not null ? new Topic(Record("topic", title)) : new Topic(Record(Xml!.Name.Namespace, "topic", title));
+        var children = Children(group);
+        int index = after is null ? children.Count : children.FindIndex(t => t.Id == after.Id) + 1;
+        InsertExisting(item, group, index, updateRanges: true);
+        return item;
+    }
+
+    internal void InsertExisting(Topic item, string group, int index, bool updateRanges)
+    {
+        if (updateRanges && group == "attached") UpdateRanges(index, false);
         if (Json is not null)
         {
             if (Json["children"] is not JsonObject groups) Json["children"] = groups = new JsonObject();
             if (groups[group] is not JsonArray array) groups[group] = array = new JsonArray();
-            var item = Record("topic", title);
-            int index = after is null ? array.Count : array.IndexOf(after.Json!) + 1;
-            if (group == "attached") UpdateRanges(index, false);
-            array.Insert(index, item);
-            return new Topic(item);
+            array.Insert(index, item.Json!);
+            return;
         }
         var children = Ensure(Xml!, "children");
         var list = children.Elements().FirstOrDefault(e => e.Name.LocalName == "topics" && ((string?)e.Attribute("type") ?? "attached") == group);
         if (list is null) children.Add(list = new XElement(Xml!.Name.Namespace + "topics", new XAttribute("type", group)));
-        var node = Record(Xml!.Name.Namespace, "topic", title);
-        var members = list.Elements().Where(e => e.Name.LocalName == "topic").ToList();
-        if (group == "attached") UpdateRanges(after is null ? members.Count : members.IndexOf(after.Xml!) + 1, false);
-        if (after is null) list.Add(node);
-        else after.Xml!.AddAfterSelf(node);
-        return new Topic(node);
+        var next = list.Elements().Where(e => e.Name.LocalName == "topic").ElementAtOrDefault(index);
+        if (next is null) list.Add(item.Xml!);
+        else next.AddBeforeSelf(item.Xml!);
     }
 
     internal void Detach()
@@ -280,17 +306,43 @@ public sealed partial class Topic : MapItem
         else Xml!.Remove();
     }
 
-    internal void UpdateRanges(int index, bool deleting)
+    IEnumerable<MapItem> Decorations(string container, string name) => Json is not null
+        ? (Json[container] as JsonArray)?.OfType<JsonObject>().Select(x => new MapItem(x)) ?? []
+        : Child(Xml, container)?.Elements().Where(x => x.Name.LocalName == name).Select(x => new MapItem(x)) ?? [];
+
+    internal IEnumerable<string> SummaryTopicsCoveringOnly(int index)
+    {
+        foreach (var item in Decorations("summaries", "summary"))
+        {
+            if (item.TopicRange != (index, index)) continue;
+            string id = item.Attribute("topicId");
+            yield return id.Length == 0 ? item.Attribute("topic-id") : id;
+        }
+    }
+
+    internal void UpdateRanges(int index, bool deleting, int? movedTo = null)
     {
         foreach (var (container, name) in new[] { ("boundaries", "boundary"), ("summaries", "summary") })
         {
-            var records = Json is not null
-                ? (Json[container] as JsonArray)?.OfType<JsonObject>().Select(x => new MapItem(x)).ToArray()
-                : Child(Xml, container)?.Elements().Where(x => x.Name.LocalName == name).Select(x => new MapItem(x)).ToArray();
-            foreach (var item in records ?? [])
+            foreach (var item in Decorations(container, name).ToArray())
             {
-                var parts = item.Attribute("range").Trim('(', ')').Split(',');
-                if (parts.Length != 2 || !int.TryParse(parts[0], out int first) || !int.TryParse(parts[1], out int last) || index > last) continue;
+                if (item.TopicRange is not { } range) continue;
+                var (first, last) = range;
+                if (movedTo is int to)
+                {
+                    if (last >= Children().Count) continue;
+                    int Remap(int i)
+                    {
+                        if (i == index) return to;
+                        if (i > index && i <= to) return i - 1;
+                        if (i >= to && i < index) return i + 1;
+                        return i;
+                    }
+                    var remapped = Enumerable.Range(first, last - first + 1).Select(Remap);
+                    item.SetAttribute("range", $"({remapped.Min()},{remapped.Max()})");
+                    continue;
+                }
+                if (index > last) continue;
                 int delta = deleting ? -1 : 1;
                 if (index < first || (!deleting && index == first)) first += delta;
                 last += delta;

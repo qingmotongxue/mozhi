@@ -18,6 +18,22 @@ internal static class ParityChecks
     }
     public static void Run(string fixtures,string output)
     {
+        foreach (bool right in new[] { true, false })
+        {
+            var target = new TopicDropTarget("branch", new RectangleF(100, 100, 90, 36), right, true, false);
+            float edge = right ? 190 : 100;
+            PointF Tip(float offset) => new(edge + (right ? offset : -offset), 118);
+            var nearby = target.Candidate(Tip(38), 1, null);
+            Check(nearby?.Drop.Placement == DropPlacement.Child, "child insertion from the outgoing side");
+            Check(target.Candidate(Tip(55), 1, nearby?.Drop)?.Drop == nearby?.Drop, "stable branch-tip selection");
+            Check(target.Candidate(Tip(64), 1, nearby?.Drop) == null, "leaving the target releases the branch");
+            Check(target.Candidate(new PointF(right ? 76 : 214, 92), 1, null)?.Drop.Placement == DropPlacement.Before,
+                  "sibling insertion from the connector gap");
+            var wide = new RectangleF(right ? 196 : -86, 102, 180, 32);
+            var grip = new PointF(right ? wide.Right - 6 : wide.Left + 6, 118);
+            Check(target.Candidate(grip, 1, null) == null && target.EdgeContact(wide, grip, 1, null)?.Drop.Placement == DropPlacement.Child,
+                  "edge contact attaches a wide topic without covering the parent");
+        }
         foreach (string format in new[]{"modern","legacy"})
         {
             string file=Path.Combine(output,"parity-"+format+".xmind");
@@ -27,6 +43,7 @@ internal static class ParityChecks
             free.SetPosition(new PointF(-115.25f, 86.5f));
             free.Insert("随主题拖动");
             free.SetPosition(new PointF(-109.25f, 89.5f));
+            CheckBranchDrops(doc, sheet, a, b, free, Path.Combine(output, "docked-" + format + ".xmind"));
             var note=Note(); a.SetRichNote(note);
             string path=doc.ImportImage(a,Png,"image/png",1,1);
             Check(a.Image?.Width==1 && doc.ReadAsset(path,1000)!.SequenceEqual(Png),"pending image before save");
@@ -84,6 +101,34 @@ internal static class ParityChecks
             }
         }
         Console.WriteLine("PASS image resize bounds, portrait and landscape");
+    }
+
+    static void CheckBranchDrops(MapDocument doc, Sheet sheet, Topic first, Topic second, Topic free, string output)
+    {
+        var original = free.Position!.Value;
+        var detail = free.Children().Single();
+        Check(sheet.MoveTopic(free.Id, new TopicDrop(first.Id, DropPlacement.Child, true), default), "dock a floating subtree");
+        Check(sheet.Find(free.Id).Parent?.Id == first.Id && free.Position is null && free.Children().Single().Id == detail.Id,
+              "retain the topic ID and children, clear its floating position");
+        var snapshot = doc.Snapshot();
+        Check(!sheet.MoveTopic(free.Id, new TopicDrop(detail.Id, DropPlacement.Child, true), default) &&
+              snapshot.SequenceEqual(doc.Snapshot()), "reject cycles without side effects");
+        Check(sheet.MoveTopic(free.Id, new TopicDrop(second.Id, DropPlacement.Before, true), default), "move from child to sibling");
+        var siblings = sheet.Root.Children();
+        int slot = siblings.FindIndex(t => t.Id == second.Id);
+        bool leftReversed = sheet.Root.BalancedLayout && slot >= sheet.Root.RightCount(siblings.Count);
+        Check(siblings[slot + (leftReversed ? 1 : -1)].Id == free.Id, "insert in the displayed gap");
+        var frame = sheet.AddBoundary([free.Id], "跟随原主题");
+        Check(sheet.MoveTopic(free.Id, new TopicDrop(second.Id, DropPlacement.After, true), default) &&
+              frame.Range is { } range && sheet.Root.Children()[range.First].Id == free.Id,
+              "the existing boundary still covers its topic after reordering");
+        frame.Remove();
+        doc.Save(output);
+        var saved = MapDocument.Open(output).Sheets[0].Find(free.Id);
+        Check(saved.Group == "attached" && saved.Topic.Position == null && saved.Topic.Children().Single().Id == detail.Id,
+              "saved attachment and subtree survive reopening");
+        Check(sheet.MoveTopic(free.Id, null, original) && sheet.Find(free.Id).Group == "detached" && free.Position == original,
+              "dragging out restores the floating subtree");
     }
 
     static void Manifest(string file,string path,string format,bool present)

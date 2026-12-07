@@ -69,6 +69,7 @@ enum EditorVerification {
             try verifySheetTabs(at: folder)
             try verifyInlineFileNaming()
             try verifyRootFolding(at: folder)
+            try verifyMagneticDrops(at: folder)
             try verifyInsertedAssets(at: folder)
             try verifyMCPTransaction()
             try verifyEditor(at: folder)
@@ -1055,6 +1056,24 @@ enum EditorVerification {
             canvas.mouseUp(with: mouse(.leftMouseUp, at: CGPoint(x: grab.x + 64, y: grab.y + 4), in: canvas))
             print(String(format: "PASS: 32 native drag updates on a 3,022-topic map, median %.1f ms, p95 %.1f ms",
                          timings.sorted()[16], timings.sorted()[30]))
+            guard let free = canvas.scene?.byID[freeID], let hub = canvas.scene?.byID[root.id] else {
+                throw Failure("Missing nodes for the large-map attachment")
+            }
+            let source = canvas.viewport(free.rect), hubFrame = canvas.viewport(hub.rect)
+            canvas.mouseDown(with: mouse(.leftMouseDown, at: CGPoint(x: source.midX, y: source.midY), in: canvas))
+            var dockingTimes: [Double] = []
+            for step in 0..<24 {
+                let at = CGPoint(x: hubFrame.maxX + 19 + CGFloat(step), y: hubFrame.midY)
+                let began = ProcessInfo.processInfo.systemUptime
+                canvas.mouseDragged(with: mouse(.leftMouseDragged, at: at, in: canvas))
+                canvas.displayIfNeeded()
+                dockingTimes.append((ProcessInfo.processInfo.systemUptime - began) * 1_000)
+                try expect(canvas.visibleInsertion?.target == root.id, "The large map keeps its live insertion marker")
+            }
+            canvas.mouseUp(with: mouse(.leftMouseUp, at: CGPoint(x: hubFrame.maxX + 42, y: hubFrame.midY), in: canvas))
+            try expect(canvas.scene?.byID[freeID]?.parent == root.id, "Large-map attachment uses the visible branch tip")
+            print(String(format: "PASS: 24 native attachment updates on 3,022 topics, first %.1f ms, p95 %.1f ms",
+                         dockingTimes[0], dockingTimes.sorted()[22]))
         }
         bigDocument?.close()
     }
@@ -1177,6 +1196,108 @@ enum EditorVerification {
         try expect(document.workbook.topic(floatingID, in: 0)?.title == "q", "Typing on a selected node edits it directly")
         try expect(abs(canvas.zoom - priorZoom) < 0.001, "Inline edit keeps current zoom")
         return floatingID
+    }
+
+    private static func verifyMagneticDrops(at folder: URL) throws {
+        guard let document = try NSDocumentController.shared.openUntitledDocumentAndDisplay(true) as? MindDocument,
+              let editor = document.windowControllers.first as? EditorController else { throw Failure("No drag fixture window") }
+        defer { document.close() }
+        let canvas = editor.surface.canvas
+        var root = document.workbook.sheets[0].root, free = newTopic("自由主题")
+        let first = newTopic("分支一"), second = newTopic("分支二"), detail = newTopic("随附内容")
+        free.setChildren([detail])
+        free["position"] = ["x": -100, "y": 150]
+        root.setRootBranches([first, second], rightCount: 2)
+        root.setChildren([free], group: "detached")
+        func send(_ kind: NSEvent.EventType, at point: CGPoint) {
+            let location = canvas.viewport(CGRect(origin: point, size: .zero)).origin
+            let event = mouse(kind, at: location, in: canvas)
+            switch kind {
+            case .leftMouseDown: canvas.mouseDown(with: event)
+            case .leftMouseDragged: canvas.mouseDragged(with: event)
+            default: canvas.mouseUp(with: event)
+            }
+        }
+        func grab() throws {
+            guard let rect = canvas.scene?.byID[free.id]?.rect else { throw Failure("Missing free topic") }
+            send(.leftMouseDown, at: CGPoint(x: rect.midX, y: rect.midY))
+        }
+        for layout in MapLayout.allCases {
+            root["structureClass"] = layout.rawValue
+            document.change("吸附测试") { book in book.sheets[0]["rootTopic"] = root; return true }
+            canvas.fit()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            guard let target = canvas.scene?.byID[first.id], let next = canvas.scene?.byID[second.id] else {
+                throw Failure("Missing drop targets")
+            }
+            let rect = target.rect, unit = min(1.6, 1 / canvas.zoom)
+            func atTip(_ distance: CGFloat) -> CGPoint {
+                switch target.direction {
+                case .right: return CGPoint(x: rect.maxX + distance * unit, y: rect.midY)
+                case .left: return CGPoint(x: rect.minX - distance * unit, y: rect.midY)
+                case .down: return CGPoint(x: rect.midX, y: rect.maxY + distance * unit)
+                case .up: return CGPoint(x: rect.midX, y: rect.minY - distance * unit)
+                }
+            }
+            if layout == .right, let source = canvas.scene?.byID[free.id], let window = editor.window {
+                let grip = source.rect.width - 3
+                let offCenter = CGPoint(x: rect.maxX + 6 * unit + grip, y: rect.midY)
+                send(.leftMouseDown, at: CGPoint(x: source.rect.minX + grip, y: source.rect.midY))
+                send(.leftMouseDragged, at: offCenter)
+                try expect(grip > 52 * unit && canvas.visibleInsertion?.target == first.id,
+                           "The leading edge can attach when a topic is grabbed at its far end")
+                canvas.keyDown(with: key(.keyDown, "\u{1b}", code: 53, in: window))
+                send(.leftMouseUp, at: offCenter)
+                try expect(canvas.visibleInsertion == nil && document.workbook.sheets[0].root.children("detached").first?.id == free.id,
+                           "Escape cancels the visible attachment before mouse-up")
+            }
+            try grab()
+            send(.leftMouseDragged, at: atTip(39))
+            try expect(canvas.visibleInsertion?.target == first.id && canvas.visibleInsertion?.placement == .inside &&
+                       document.workbook.sheets[0].root.children("detached").first?.id == free.id,
+                       "Approaching the branch tip previews a child without modifying the document")
+            if layout == .right { try capture(canvas, at: folder.appendingPathComponent("branch-drop-preview.png")) }
+            send(.leftMouseDragged, at: atTip(55))
+            try expect(canvas.visibleInsertion?.target == first.id, "Small outward motion retains the displayed destination")
+            send(.leftMouseDragged, at: atTip(165))
+            try expect(canvas.visibleInsertion == nil, "Leaving the branch clears its insertion marker")
+            send(.leftMouseDragged, at: atTip(38))
+            send(.leftMouseUp, at: atTip(39))
+            let attached = document.workbook.topic(first.id, in: 0)?.children().first
+            try expect(attached?.id == free.id && attached?.children().first?.id == detail.id && attached?["position"] == nil,
+                       "Releasing outside the target attaches the original subtree to the displayed parent")
+            if layout == .right {
+                let url = folder.appendingPathComponent("native-attached.xmind")
+                try document.data(ofType: type).write(to: url)
+                var reopened = Workbook()
+                _ = try XMindFile(data: Data(contentsOf: url), workbook: &reopened)
+                try expect(reopened.topic(first.id, in: 0)?.children().first?.id == free.id &&
+                           reopened.sheets[0].root.children("detached").isEmpty,
+                           "The attachment survives saving and reopening the XMind file")
+            }
+            document.history.undo()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.19))
+            try expect(document.workbook.sheets[0].root.children("detached").first?.id == free.id,
+                       "One undo returns the subtree to the floating group")
+
+            let vertical = target.direction.isVertical
+            let gap: CGPoint
+            if vertical {
+                gap = CGPoint(x: (rect.maxX + next.rect.minX) / 2,
+                              y: target.direction == .up ? rect.maxY + 16 * unit : rect.minY - 16 * unit)
+            } else {
+                gap = CGPoint(x: target.direction == .left ? rect.maxX + 16 * unit : rect.minX - 16 * unit,
+                              y: (rect.maxY + next.rect.minY) / 2)
+            }
+            try grab()
+            send(.leftMouseDragged, at: gap)
+            try expect(canvas.visibleInsertion != nil && canvas.visibleInsertion?.placement != .inside,
+                       "The incoming connector gap previews a sibling in every layout")
+            send(.leftMouseUp, at: gap)
+            try expect(document.workbook.sheets[0].root.children().map(\.id) == [first.id, free.id, second.id],
+                       "The displayed gap becomes the real sibling order")
+        }
+        print("PASS: Native branch-tip and sibling-gap drops in five layouts, hysteresis, leaving a target and undo")
     }
 
     private static func verifyRootFolding(at folder: URL) throws {

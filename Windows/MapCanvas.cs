@@ -23,8 +23,9 @@ internal sealed partial class MapCanvas : Control
         public readonly string Id = topic.Id;
         public readonly int Level = level, Color = color;
         public readonly List<Box> Children = [];
-        public Box? FloatingRoot;
-        public bool Floating => FloatingRoot == this;
+        public Box? Parent;
+        public string Group = "attached";
+        public bool Floating => Parent is null && Group == "detached";
         public string Title = "", Labels = "";
         public float Width, Height, TitleHeight, Span, Before, After;
         public SizeF TextSize;
@@ -63,6 +64,7 @@ internal sealed partial class MapCanvas : Control
     public event Action<string, string>? Renamed;
     public event Action<string>? FoldRequested;
     public event Action<PointF>? CreateFloating;
+    public event Func<string, TopicDrop?, PointF, bool>? MoveRequested;
     public event Func<bool>? CanSelectOnHover;
     public event Action? ZoomChanged;
     public float Zoom => zoom;
@@ -83,6 +85,7 @@ internal sealed partial class MapCanvas : Control
 
     public void Display(MapDocument doc, Sheet value, string selectedId, bool reset)
     {
+        if (topicDrag != null) CancelGesture();
         if (document != doc || sheet?.Id != value.Id)
         {
             ClearObjectSelection();
@@ -136,7 +139,12 @@ internal sealed partial class MapCanvas : Control
         if (t.Folded) b.Hidden = children.Count;
         else
             for (int i = 0; i < children.Count; i++)
-                b.Children.Add(Measure(g, children[i].Child, level + 1, level == 0 ? i % Branch.Length : color));
+            {
+                var child = Measure(g, children[i].Child, level + 1, level == 0 ? i % Branch.Length : color);
+                child.Group = children[i].Group;
+                child.Parent = b;
+                b.Children.Add(child);
+            }
         ReserveBoundarySpace(b);
         b.Span = Math.Max(b.Height, Span(b.Children));
         return b;
@@ -151,7 +159,6 @@ internal sealed partial class MapCanvas : Control
             top += child.Before;
             float x = side > 0 ? parent.Bounds.Right + 64 : parent.Bounds.Left - 64 - child.Width;
             child.Side = side;
-            child.FloatingRoot = parent.FloatingRoot;
             child.Bounds = new RectangleF(x, top + (child.Span - child.Height) / 2, child.Width, child.Height);
             lines.Add((parent, child));
             Place(child, child.Children, side);
@@ -169,7 +176,9 @@ internal sealed partial class MapCanvas : Control
             "org.xmind.ui.logic.left" => 0, "org.xmind.ui.logic.right" => root.Children.Count,
             _ => root.Topic.RightCount(root.Children.Count) };
         Place(root, root.Children.GetRange(0, right), 1);
-        Place(root, root.Children.GetRange(right, root.Children.Count - right), -1);
+        var left = root.Children.GetRange(right, root.Children.Count - right);
+        if (root.Topic.BalancedLayout) left.Reverse();
+        Place(root, left, -1);
         var detached = sheet.Root.Children("detached");
         if (detached.Count != 0)
         {
@@ -177,7 +186,7 @@ internal sealed partial class MapCanvas : Control
             foreach (var topic in detached)
             {
                 var b = Measure(g, topic, 1, boxes.Count % Branch.Length);
-                b.FloatingRoot = b;
+                b.Group = "detached";
                 floatingRoots.Add(b);
                 var position = topic.Position ?? new PointF(area.Left + (area.Width - b.Width) / 2,
                                                             area.Bottom + 70 + (b.Span - b.Height) / 2);
@@ -250,24 +259,28 @@ internal sealed partial class MapCanvas : Control
         DrawBoundaries(g,view);
         foreach (var (p, c) in lines)
         {
+            if (pointerTraveled && topicDrag?.Box == c) continue;
             if (!RectangleF.Union(p.Bounds,c.Bounds).IntersectsWith(view)) continue;
             float start = c.Side > 0 ? p.Bounds.Right : p.Bounds.Left, end = c.Side > 0 ? c.Bounds.Left : c.Bounds.Right, mid = (start+end)/2;
             using var pen = new Pen(Branch[c.Color], p.Level == 0 ? 2.1f : 1.5f);
             g.DrawBezier(pen, start, MidY(p), mid, MidY(p), mid, MidY(c), end, MidY(c));
         }
-        var movingRoot = pointerTraveled ? floatingDrag?.Box : null;
-        IEnumerable<Box> drawOrder = movingRoot is null ? boxes.Values :
-            boxes.Values.Where(b => b.FloatingRoot != movingRoot).Concat(boxes.Values.Where(b => b.FloatingRoot == movingRoot));
+        var moving = pointerTraveled ? topicDrag?.Members : null;
+        IEnumerable<Box> drawOrder = moving is null ? boxes.Values :
+            boxes.Values.Where(b => !moving.Contains(b)).Concat(boxes.Values.Where(moving.Contains));
+        DrawDropConnection(g);
         foreach (var b in drawOrder)
         {
             var fr = RectangleF.Inflate(b.Bounds, 32, 4);
             if (!fr.IntersectsWith(view)) continue;
             var accent = Branch[b.Color];
-            using var fill = new SolidBrush(b.Level == 0 ? Color.FromArgb(35,73,59) : b.Level == 1 ? Tint(accent,.17f) : Color.White);
+            var background = b.Level == 0 ? Color.FromArgb(35,73,59) : b.Level == 1 ? Tint(accent,.17f) : Color.White;
+            using var fill = new SolidBrush(topicDrag?.Destination != null && moving?.Contains(b) == true ? Color.FromArgb(145, background) : background);
             using var border = new Pen(b.Level == 0 ? fill.Color : Tint(accent,.62f), 1);
             using var path = Rounded(b.Bounds, b.Level == 0 ? 13 : 8);
             g.FillPath(fill,path); g.DrawPath(border,path);
-            if (objectId is null && imageId is null && (b.Topic.Id == selected || extraTopics.Contains(b.Topic.Id)))
+            if (objectId is null && imageId is null && !(topicDrag?.Destination != null && moving?.Contains(b) == true) &&
+                (b.Topic.Id == selected || extraTopics.Contains(b.Topic.Id)))
             {
                 using var selection = new Pen(Green, 1.6f);
                 using var outline = Rounded(RectangleF.Inflate(b.Bounds, 3, 3), 10);
@@ -308,6 +321,7 @@ internal sealed partial class MapCanvas : Control
             if (b.Hidden > 0) g.DrawString(b.Hidden.ToString(), smallFont, badgeText, badge, centered);
             else g.DrawLine(border, badge.Left + 5, badge.Top + badge.Height/2, badge.Right - 5, badge.Top + badge.Height/2);
         }
+        DrawInsertionSlot(g);
     }
 
     static RectangleF Badge(Box b)
@@ -344,9 +358,9 @@ internal sealed partial class MapCanvas : Control
             bool linking = relationFrom is not null;
             PickTopic(box,e);
             if (!linking && plain && e.Clicks == 2 && imageId is null) BeginRename();
-            else if (!linking && plain && e.Clicks == 1 && box.Floating)
+            else if (!linking && plain && e.Clicks == 1 && box.Level > 0 && box.Group is "attached" or "detached")
             {
-                floatingDrag = new(box, new PointF(p.X - box.Bounds.X, p.Y - box.Bounds.Y), box.Bounds.Location, SubtreeBounds(box));
+                topicDrag = new(box, new PointF(p.X - box.Bounds.X, p.Y - box.Bounds.Y));
                 ShowFold(null);
                 Capture = true;
             }
@@ -362,10 +376,10 @@ internal sealed partial class MapCanvas : Control
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (pressedFold is not null || blankPressed || floatingDrag is not null)
+        if (pressedFold is not null || blankPressed || topicDrag is not null)
         {
             TrackTravel(e.Location);
-            MoveFloating(e.Location);
+            MoveDraggedTopic(e.Location);
             return;
         }
         if (MoveObject(e.Location)) return;
@@ -394,23 +408,24 @@ internal sealed partial class MapCanvas : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (e.Button == MouseButtons.Left && (pressedFold is not null || blankPressed || floatingDrag is not null))
+        if (e.Button == MouseButtons.Left && (pressedFold is not null || blankPressed || topicDrag is not null))
         {
             TrackTravel(e.Location);
-            MoveFloating(e.Location);
+            MoveDraggedTopic(e.Location);
             var fold = pressedFold;
-            var drag = floatingDrag;
+            var drag = topicDrag;
             bool click = !pointerTraveled && ClientRectangle.Contains(e.Location);
             bool create = blankPressed && click && createOnRelease;
             if (blankPressed && click && !createOnRelease && e.Clicks == 1) previousClick = ClickTarget.Blank;
-            floatingDrag = null; pressedFold = null; blankPressed = false;
+            topicDrag = null; pressedFold = null; blankPressed = false;
             Capture = false;
             if (fold is not null && click) FoldRequested?.Invoke(fold);
             else if (create) CreateFloating?.Invoke(World(e.Location));
-            else if (drag is not null && drag.Origin != drag.Box.Bounds.Location)
+            else if (drag is not null && pointerTraveled)
             {
-                var position = drag.Box.Bounds.Location;
-                if (Edit?.Invoke(() => drag.Box.Topic.SetPosition(position)) != true) { invalidScene = true; Invalidate(); }
+                if (!ClientRectangle.Contains(e.Location) || (drag.Destination is null && drag.OverOriginal) ||
+                    MoveRequested?.Invoke(drag.Box.Id, drag.Destination, drag.Box.Bounds.Location) != true)
+                { invalidScene = true; Invalidate(); }
             }
             return;
         }
@@ -422,7 +437,7 @@ internal sealed partial class MapCanvas : Control
 
     void TrackTravel(Point point)
     {
-        float threshold = (pressedFold != null ? 8 : floatingDrag != null ? 2 : 4) * DeviceDpi / 96f;
+        float threshold = (pressedFold != null ? 8 : topicDrag != null ? 2 : 4) * DeviceDpi / 96f;
         int dx = point.X - pressAt.X, dy = point.Y - pressAt.Y;
         pointerTraveled |= (double)dx * dx + (double)dy * dy > threshold * threshold;
     }

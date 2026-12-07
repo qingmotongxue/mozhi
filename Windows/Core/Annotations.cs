@@ -21,14 +21,7 @@ public sealed class Boundary : MapAnnotation
 {
     internal Boundary(JsonObject json) : base(json) { }
     internal Boundary(XElement xml) : base(xml) { }
-    public (int First, int Last)? Range
-    {
-        get
-        {
-            var pair = Attribute("range").Trim('(',')').Split(',');
-            return pair.Length == 2 && int.TryParse(pair[0],out int a) && int.TryParse(pair[1],out int b) && a >= 0 && b >= a ? (a,b) : null;
-        }
-    }
+    public (int First, int Last)? Range => TopicRange;
 }
 
 public readonly record struct CurveHandles(PointF First, PointF Second);

@@ -110,6 +110,7 @@ internal sealed partial class EditorWindow : Form
         canvas.Hovered += id => SelectTopic(id, false, revealInOutline: false);
         canvas.CanSelectOnHover += () => ActiveForm == this && !inspector.ContainsFocus && ActiveControl is not TextBoxBase;
         canvas.FoldRequested += Toggle;
+        canvas.MoveRequested += (id, drop, position) => CommitInputs() && ChangeIf(() => Current.MoveTopic(id, drop, position));
         canvas.CreateFloating += position =>
         {
             if (!CommitInputs()) return;
@@ -315,10 +316,11 @@ internal sealed partial class EditorWindow : Form
         while (list.Count>1 && (list.Count>24 || list.Sum(x=>(long)x.Content.Length)>32*1024*1024)) list.RemoveAt(0);
     }
     void Restore(State s) { doc.Restore(s.Content); sheetId=s.Sheet; selected=s.Topic; revision=s.Revision; }
-    bool Change(Action action,bool reset=false)
+    bool Change(Action action,bool reset=false) => ChangeIf(() => { action(); return true; }, reset);
+    bool ChangeIf(Func<bool> action,bool reset=false)
     {
         var before=Snapshot();
-        try { action(); doc.Validate(); }
+        try { if (!action()) return false; doc.Validate(); }
         catch(Exception e) { Restore(before); ShowDocument(); Error(e); return false; }
         Push(undo,before); redo.Clear(); revision=++serial; RetainImages();
         ShowDocument(reset);

@@ -76,15 +76,21 @@ private final class TopicTitleCell: NSTextFieldCell {
 }
 
 final class MapCanvas: NSView, NSTextFieldDelegate {
-    private struct Insertion: Hashable {
-        let target: String
-        let placement: Workbook.DropPlacement
-        let rootSide: Workbook.RootSide?
+    private enum DropGuide {
+        case insert(TopicInsertion)
+        case float(CGPoint)
+
+        var insertion: TopicInsertion? {
+            if case .insert(let value) = self { return value }
+            return nil
+        }
     }
 
-    private enum DropGuide {
-        case insert(Insertion)
-        case float(CGPoint)
+    private struct DropMarker {
+        let slot: CGRect
+        let connector: BranchLine?
+        let parentOutline: CGRect?
+        var bounds: CGRect { slot.union(connector?.bounds ?? .null).union(parentOutline ?? .null) }
     }
 
     private struct Viewport {
@@ -285,6 +291,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
     #if MOZHI_VERIFY
     var visibleFoldCenter: CGPoint? { foldControl?.center }
+    var visibleInsertion: TopicInsertion? { dropMarker == nil ? nil : dropGuide?.insertion }
     func displayedTopicRect(for id: String) -> CGRect? { scene?.byID[id].map(presentationRect) }
     func displayedImageFrame(for id: String) -> CGRect? {
         guard let node = scene?.byID[id] else { return nil }
@@ -312,8 +319,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     private var draggedNodes: Set<String> = []
     private var floatingOffset: CGPoint?
     private var floatingDamage: CGRect?
-    private var permissions: [Insertion: Bool] = [:]
+    private var dropTargets: [TopicDropTarget] = []
+    private var permissions: [TopicInsertion: Bool] = [:]
     private var dropGuide: DropGuide?
+    private var dropMarker: DropMarker?
     private var lastHint: String?
     private var releaseRects: [String: CGRect] = [:]
     private var marquee: Marquee?
@@ -376,6 +385,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     func replaceScene(_ next: MapScene, animated: Bool) {
+        if dragCursor != nil { cancelDrag() }
         if scene?.rootID != next.rootID { previousClick = nil; cancelDrag() }
         if imageResize != nil { cancelDrag() }
         defer {
@@ -990,7 +1000,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             if showsBadge { badges.append((count, badge, node.color)) }
         }
         cg.setAlpha(1)
+        if let dropMarker { drawDropConnection(dropMarker, in: cg) }
+        cg.setAlpha(dropMarker == nil ? 1 : 0.68)
         for node in frontNodes { drawNode(node) }
+        cg.setAlpha(1)
         if !exportMode, let foldControl { drawFold(foldControl) }
         for (count, rect, color) in badges { drawFoldedBadge(count, in: rect, color: color) }
         if let activeCurve { drawRelationshipHandles(activeCurve) }
@@ -999,9 +1012,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         }
         if let movingID, let dragCursor, let original = scene.byID[movingID], !draggedNodes.isEmpty {
             if floatingOffset == nil { drawDragPreview(original, pointer: world(dragCursor), scene: scene, cg: cg) }
-            if case .insert(let insertion) = dropGuide, let target = scene.byID[insertion.target] {
-                drawDrop(target.at(presentationRect(target)), insertion: insertion)
-            }
+            if let dropMarker { drawInsertionSlot(dropMarker) }
         }
         cg.restoreGState()
         if let label = editingLabel, dirtyRect.intersects(label.frame.insetBy(dx: -2, dy: -2)) {
@@ -1186,7 +1197,8 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         let major = node.depth == 1
         let highlighted = marquee.flatMap { $0.area == nil ? nil : $0.topics } ?? selectedTopics
         let imageSelected = !exportMode && !preview && selectedImageID == node.id
-        let chosen = !exportMode && !imageSelected && (preview ? node.id == selectedID : highlighted.contains(node.id))
+        let docking = dropMarker != nil && draggedNodes.contains(node.id)
+        let chosen = !exportMode && !imageSelected && !docking && (preview ? node.id == selectedID : highlighted.contains(node.id))
         let anchor = !exportMode && !preview && (node.id == relationStart || node.id == linkDraft?.target || node.id == fileDropTopic)
         let corner: CGFloat = root ? 14 : (major ? 9 : 7)
         let path = NSBezierPath(roundedRect: rect, xRadius: corner, yRadius: corner)
@@ -1369,36 +1381,80 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         }?.id
     }
 
-    private func drawDrop(_ node: MapScene.Node, insertion: Insertion) {
-        MapColors.accent.setStroke()
-        MapColors.accent.setFill()
-        let path = NSBezierPath()
-        let port: CGPoint
-        if insertion.placement == .inside {
-            path.appendRoundedRect(node.rect.insetBy(dx: -4, dy: -4), xRadius: 10, yRadius: 10)
-            let direction: MapScene.Direction = insertion.rootSide.map { $0 == .left ? .left : .right } ?? node.direction
-            switch direction {
-            case .right: port = CGPoint(x: node.rect.maxX + 8, y: node.rect.midY)
-            case .left: port = CGPoint(x: node.rect.minX - 8, y: node.rect.midY)
-            case .down: port = CGPoint(x: node.rect.midX, y: node.rect.maxY + 8)
-            case .up: port = CGPoint(x: node.rect.midX, y: node.rect.minY - 8)
-            }
-        } else if node.direction.isVertical {
-            let x = insertion.placement == .before ? node.rect.minX - 7 : node.rect.maxX + 7
-            path.move(to: CGPoint(x: x, y: node.rect.minY - 3))
-            path.line(to: CGPoint(x: x, y: node.rect.maxY + 3))
-            port = CGPoint(x: x, y: node.rect.minY - 3)
-        } else {
-            let y = insertion.placement == .before ? node.rect.minY - 6 : node.rect.maxY + 6
-            path.move(to: CGPoint(x: node.rect.minX - 3, y: y))
-            path.line(to: CGPoint(x: node.rect.maxX + 3, y: y))
-            port = CGPoint(x: node.direction == .left ? node.rect.maxX + 3 : node.rect.minX - 3, y: y)
+    private func marker(for insertion: TopicInsertion, in scene: MapScene) -> DropMarker? {
+        guard let node = scene.byID[insertion.target] else { return nil }
+        let rect = layoutRect(node)
+        let unit = min(1.6, 1 / zoom)
+        let direction = insertion.rootSide.map { $0 == .left ? MapScene.Direction.left : .right } ?? node.direction
+        let vertical = direction.isVertical
+        let size = CGSize(width: (vertical ? 9 : 29) * unit, height: (vertical ? 29 : 9) * unit)
+        func slot(at center: CGPoint) -> CGRect {
+            CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height)
         }
-        path.lineWidth = max(1.6, 2 / zoom)
-        path.lineCapStyle = .round
-        path.stroke()
-        let radius = max(2.5, 3.5 / zoom)
-        NSBezierPath(ovalIn: CGRect(x: port.x - radius, y: port.y - radius, width: radius * 2, height: radius * 2)).fill()
+        if insertion.placement == .inside {
+            let edge = MapScene.Edge(from: node.id, to: nil, direction: direction)
+            let start = edge.endpoints(from: rect, to: nil).start
+            var center = start
+            let offset = 52 * unit + (vertical ? size.height : size.width) / 2
+            switch direction {
+            case .right: center.x += offset
+            case .left: center.x -= offset
+            case .down: center.y = node.at(rect).occupiedRect.maxY + offset
+            case .up: center.y -= offset
+            }
+            let mark = slot(at: center)
+            let end = edge.endpoints(from: rect, to: mark).end
+            return DropMarker(slot: mark, connector: BranchLine(start: start, end: end, direction: direction),
+                              parentOutline: rect.insetBy(dx: -3 * unit, dy: -3 * unit))
+        }
+        let before = insertion.placement == .before
+        let occupied = node.at(rect).occupiedRect
+        let edge = vertical ? (before ? occupied.minX : occupied.maxX) : (before ? occupied.minY : occupied.maxY)
+        var gap = 15 * unit
+        if let parent = node.parent.flatMap({ scene.byID[$0] }) {
+            let distances = parent.topic.children().compactMap { child -> CGFloat? in
+                guard !draggedNodes.contains(child.id), let other = scene.byID[child.id], other.direction == direction else { return nil }
+                let area = other.occupiedRect
+                let distance = vertical ? (before ? edge - area.maxX : area.minX - edge)
+                                        : (before ? edge - area.maxY : area.minY - edge)
+                return distance > 0 ? distance : nil
+            }
+            if let distance = distances.min() { gap = min(29 * unit, distance / 2) }
+        }
+        let axis = edge + (before ? -gap : gap)
+        let center = vertical ? CGPoint(x: axis, y: rect.midY) : CGPoint(x: rect.midX, y: axis)
+        return DropMarker(slot: slot(at: center), connector: nil, parentOutline: nil)
+    }
+
+    private func drawDropConnection(_ marker: DropMarker, in cg: CGContext) {
+        let unit = min(1.6, 1 / zoom)
+        MapColors.accent.setStroke()
+        if let outline = marker.parentOutline {
+            let path = NSBezierPath(roundedRect: outline, xRadius: 9, yRadius: 9)
+            path.lineWidth = 1.6 * unit
+            path.stroke()
+        }
+        if let line = marker.connector {
+            cg.setLineWidth(2 * unit)
+            cg.addPath(line.path)
+            cg.strokePath()
+        }
+    }
+
+    private func drawInsertionSlot(_ marker: DropMarker) {
+        let unit = min(1.6, 1 / zoom)
+        let shape = NSBezierPath(roundedRect: marker.slot, xRadius: 3 * unit, yRadius: 3 * unit)
+        MapColors.paper.setStroke()
+        shape.lineWidth = 4 * unit
+        shape.stroke()
+        if marker.connector != nil {
+            MapColors.accent.setStroke()
+            shape.lineWidth = 2 * unit
+            shape.stroke()
+        } else {
+            MapColors.accent.setFill()
+            shape.fill()
+        }
     }
 
     private func dragTranslation(for node: MapScene.Node, pointer: CGPoint) -> CGPoint {
@@ -1413,7 +1469,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         let snapped: Bool
         if case .insert = dropGuide { snapped = true } else { snapped = false }
         cg.setAlpha(dropGuide == nil ? 0.54 : (snapped ? 0.76 : 0.91))
-        if !snapped && draggedNodes.count <= 24 {
+        if draggedNodes.count <= 24 {
             for edge in scene.edges where draggedNodes.contains(edge.from) {
                 guard let parent = scene.byID[edge.from] else { continue }
                 let child = edge.to.flatMap { scene.byID[$0] }
@@ -1699,7 +1755,13 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
 
     private func beginTopicDrag(_ node: MapScene.Node) {
         recordDrag(of: node.topic)
-        guard node.parent == nil, let scene else { return }
+        guard let scene else { return }
+        dropTargets = scene.nodes.reversed().compactMap { item in
+            guard !draggedNodes.contains(item.id) else { return nil }
+            return TopicDropTarget(id: item.id, rect: item.rect, direction: item.direction, allowsSiblings: item.parent != nil,
+                                   balancedRoot: item.depth == 0 && scene.layout == .balanced)
+        }
+        guard node.parent == nil else { return }
         floatingOffset = .zero
         // Links to another branch can span the canvas. For unannotated drags, only repaint the moving subtree.
         guard scene.relationships.allSatisfy({ link in
@@ -1720,14 +1782,18 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func updateTopicDrag(at point: CGPoint) {
-        guard let movingID, let node = scene?.byID[movingID] else { return }
-        let oldOffset = floatingOffset, oldGuide = dropGuide
+        guard let movingID, let scene, let node = scene.byID[movingID] else { return }
+        let oldOffset = floatingOffset, previous = dropGuide?.insertion
         dragCursor = point
         if floatingOffset != nil { floatingOffset = dragTranslation(for: node, pointer: world(point)) }
-        updateGuide(at: point)
-        if case .insert = oldGuide { needsDisplay = true }
-        else if case .insert = dropGuide { needsDisplay = true }
-        else if let area = floatingDamage, let oldOffset, let floatingOffset {
+        updateGuide(at: point, previous: previous)
+        let next = dropGuide?.insertion
+        if previous != next {
+            if let old = dropMarker { setNeedsDisplay(viewport(old.bounds).insetBy(dx: -6, dy: -6)) }
+            dropMarker = next.flatMap { marker(for: $0, in: scene) }
+            if let new = dropMarker { setNeedsDisplay(viewport(new.bounds).insetBy(dx: -6, dy: -6)) }
+        }
+        if let area = floatingDamage, let oldOffset, let floatingOffset {
             setNeedsDisplay(viewport(area.offsetBy(dx: oldOffset.x, dy: oldOffset.y)))
             setNeedsDisplay(viewport(area.offsetBy(dx: floatingOffset.x, dy: floatingOffset.y)))
         } else { needsDisplay = true }
@@ -1739,61 +1805,41 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         delegate?.canvasDragHint(newValue)
     }
 
-    private func allowed(_ insertion: Insertion, movingID: String) -> Bool {
+    private func allowed(_ insertion: TopicInsertion, movingID: String) -> Bool {
         if let cached = permissions[insertion] { return cached }
         let permitted = delegate?.canvasCanMove(movingID, onto: insertion.target, placement: insertion.placement) == true
         permissions[insertion] = permitted
         return permitted
     }
 
-    private func updateGuide(at current: CGPoint) {
+    private func updateGuide(at current: CGPoint, previous: TopicInsertion?) {
         dropGuide = nil
         guard let movingID, let scene, bounds.contains(current) else {
             hint("释放到画布内以移动主题")
             return
         }
         let point = world(current)
-        let radius = min(75, 15 / zoom)
-        var nearest: (Insertion, CGFloat)?
-        var blocked = false
-        for node in scene.nodes.reversed() {
-            let rect = layoutRect(node)
-            let inside = rect.contains(point)
-            if draggedNodes.contains(node.id) {
-                if inside && floatingOffset == nil { blocked = true }
-                continue
-            }
-            let vertical = node.direction.isVertical
-            let cross = vertical ? point.y : point.x
-            let crossMin = vertical ? rect.minY : rect.minX
-            let crossMax = vertical ? rect.maxY : rect.maxX
-            let axis = vertical ? point.x : point.y
-            let low = vertical ? rect.minX : rect.minY
-            let high = vertical ? rect.maxX : rect.maxY
-            let zone = min((high - low) * 0.23, max(5, 8 / zoom))
-            guard inside || (node.parent != nil && cross >= crossMin - radius * 0.58 && cross <= crossMax + radius * 0.58 &&
-                             axis >= low - radius && axis <= high + radius) else { continue }
-            let placement: Workbook.DropPlacement
-            if node.parent == nil { placement = .inside }
-            else if axis < low + zone { placement = .before }
-            else if axis > high - zone { placement = .after }
-            else if inside { placement = .inside }
-            else { continue }
-
-            let rootSide: Workbook.RootSide? = node.depth == 0 && scene.layout == .balanced
-                ? (point.x < rect.midX ? .left : .right) : nil
-            let guide = Insertion(target: node.id, placement: placement, rootSide: rootSide)
+        let unit = min(1.6, 1 / zoom)
+        guard let original = scene.byID[movingID] else { return }
+        let translation = dragTranslation(for: original, pointer: point)
+        let moving = layoutRect(original).offsetBy(dx: translation.x, dy: translation.y)
+        var nearest: (TopicInsertion, CGFloat)?
+        var blocked = floatingOffset == nil && draggedNodes.contains { scene.byID[$0]?.rect.contains(point) == true }
+        for target in dropTargets {
+            let hit = target.candidate(at: point, unit: unit, previous: previous)
+                ?? target.edgeContact(with: moving, pointer: point, unit: unit, previous: previous)
+            guard let (guide, score) = hit,
+                  score < (nearest?.1 ?? .infinity) else { continue }
             guard allowed(guide, movingID: movingID) else {
-                if inside { blocked = true }
+                if target.rect.contains(point) { blocked = true }
                 continue
             }
-            let score = inside ? -1 : min(abs(axis - low), abs(axis - high))
-            if score < (nearest?.1 ?? .infinity) { nearest = (guide, score) }
-            if inside { break }
+            nearest = (guide, score)
         }
 
-        if let (guide, _) = nearest, let target = scene.byID[guide.target] {
+        if let (guide, score) = nearest, (!blocked || score <= -16 * unit), let target = scene.byID[guide.target] {
             dropGuide = .insert(guide)
+            if guide == previous { return }
             let title = String(target.topic.displayTitle.prefix(18))
             switch guide.placement {
             case .inside:
@@ -1805,7 +1851,7 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
             case .before: hint("插入到「\(title)」\(target.direction.isVertical ? "左边" : "前面")")
             case .after: hint("插入到「\(title)」\(target.direction.isVertical ? "右边" : "后面")")
             }
-        } else if !blocked, let original = scene.byID[movingID] {
+        } else if !blocked {
             let position = CGPoint(x: point.x - dragOffset.x, y: point.y - dragOffset.y)
             dropGuide = .float(position)
             hint(original.parent == nil ? "移动自由主题" : "松手后放为自由主题")
@@ -1827,8 +1873,10 @@ final class MapCanvas: NSView, NSTextFieldDelegate {
         floatingOffset = nil
         floatingDamage = nil
         draggedNodes.removeAll(keepingCapacity: true)
+        dropTargets.removeAll(keepingCapacity: true)
         permissions.removeAll(keepingCapacity: true)
         dropGuide = nil
+        dropMarker = nil
         marquee = nil
         curveDrag = nil
         draftPress = false

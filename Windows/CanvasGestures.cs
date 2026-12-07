@@ -15,8 +15,18 @@ internal sealed partial class MapCanvas
     ClickTarget? previousClick;
     string? pressedFold, hoverFold;
     bool blankPressed, createOnRelease, pointerTraveled;
-    sealed record FloatingDrag(Box Box, PointF Grab, PointF Origin, RectangleF InitialBounds);
-    FloatingDrag? floatingDrag;
+    sealed class TopicDrag(Box box, PointF grab)
+    {
+        public readonly Box Box = box;
+        public readonly PointF Grab = grab, Origin = box.Bounds.Location;
+        public readonly HashSet<Box> Members = [];
+        public readonly List<(TopicDropTarget Target, int Depth)> Targets = [];
+        public RectangleF InitialBounds, Slot;
+        public int SubtreeDepth;
+        public bool OverOriginal;
+        public TopicDrop? Destination;
+    }
+    TopicDrag? topicDrag;
     public event Action<Point>? MenuRequested;
     static RectangleF? ImageArea(Box b) => b.Image is { } image ? new(MidX(b)-image.Width/2,b.Bounds.Top+7,image.Width,image.Height) : null;
     static PointF Corner(RectangleF r,int x,int y) => new(x<0?r.Left:r.Right,y<0?r.Top:r.Bottom);
@@ -68,22 +78,33 @@ internal sealed partial class MapCanvas
         return area;
     }
 
-    void MoveFloating(Point point)
+    void MoveDraggedTopic(Point point)
     {
-        if (floatingDrag is not { } drag || !pointerTraveled) return;
+        if (topicDrag is not { } drag || !pointerTraveled || sheet is null) return;
+        if (drag.Members.Count == 0)
+        {
+            void Record(Box b) { drag.Members.Add(b); foreach (var child in b.Children) Record(child); }
+            Record(drag.Box);
+            drag.InitialBounds = SubtreeBounds(drag.Box);
+            drag.SubtreeDepth = sheet.Walk(drag.Box.Topic).Max(row => row.Depth);
+            bool balanced = root?.Topic.BalancedLayout == true;
+            foreach (var b in boxes.Values)
+                if (!drag.Members.Contains(b))
+                    drag.Targets.Add((new(b.Id, b.Bounds, b.Side > 0, b.Parent != null && b.Group == "attached", b == root && balanced), b.Level));
+            if (drag.Box.Parent is { } parent) InvalidateArea(RectangleF.Union(parent.Bounds, drag.Box.Bounds));
+        }
         var cursor = World(point);
         float x = Math.Clamp(cursor.X - drag.Grab.X, -99_999, 99_999);
         float y = Math.Clamp(cursor.Y - drag.Grab.Y, -99_999, 99_999);
         float dx = x - drag.Box.Bounds.X, dy = y - drag.Box.Bounds.Y;
+        var originalPoint = new PointF(cursor.X + drag.Box.Bounds.X - drag.Origin.X,
+                                       cursor.Y + drag.Box.Bounds.Y - drag.Origin.Y);
+        drag.OverOriginal = !drag.Box.Floating && drag.Members.Any(b => b.Bounds.Contains(originalPoint));
+        UpdateDropTarget(drag, cursor, new RectangleF(x, y, drag.Box.Width, drag.Box.Height), ClientRectangle.Contains(point));
         if (dx == 0 && dy == 0) return;
         var before = drag.InitialBounds;
         before.Offset(drag.Box.Bounds.X - drag.Origin.X, drag.Box.Bounds.Y - drag.Origin.Y);
-        void Move(Box box)
-        {
-            box.Bounds.Offset(dx, dy);
-            foreach (var child in box.Children) Move(child);
-        }
-        Move(drag.Box);
+        foreach (var box in drag.Members) box.Bounds.Offset(dx, dy);
         if (arcs.Count != 0 || frames.Count != 0)
         {
             using var g = CreateGraphics();
@@ -94,7 +115,77 @@ internal sealed partial class MapCanvas
         {
             var after = before;
             after.Offset(dx, dy);
-            InvalidateArea(RectangleF.Union(before, after));
+            InvalidateArea(before);
+            InvalidateArea(after);
+        }
+    }
+
+    float DropUnit => Math.Min(1.6f, 1 / Zoom);
+
+    void UpdateDropTarget(TopicDrag drag, PointF point, RectangleF moving, bool insideCanvas)
+    {
+        TopicDrop? next = null;
+        float best = float.PositiveInfinity, unit = DropUnit;
+        if (insideCanvas)
+            foreach (var (target, depth) in drag.Targets)
+            {
+                var result = target.Candidate(point, unit, drag.Destination) ?? target.EdgeContact(moving, point, unit, drag.Destination);
+                if (result is not { } hit || hit.Distance >= best) continue;
+                if (depth + drag.SubtreeDepth + (hit.Drop.Placement == DropPlacement.Child ? 1 : 0) >= 192) continue;
+                if (drag.OverOriginal && hit.Distance > -16 * unit) continue;
+                (next, best) = (hit.Drop, hit.Distance);
+            }
+        if (drag.Destination == next) return;
+        if (drag.Destination is { } previous) InvalidateArea(RectangleF.Union(boxes[previous.Target].Bounds, drag.Slot));
+        drag.Destination = next;
+        if (next is not { } drop) return;
+        var box = boxes[drop.Target];
+        float cx = MidX(box), cy = MidY(box);
+        if (drop.Placement == DropPlacement.Child)
+            cx = drop.Right ? box.Bounds.Right + 66.5f * unit : box.Bounds.Left - 66.5f * unit;
+        else
+        {
+            bool before = drop.Placement == DropPlacement.Before;
+            float edge = before ? box.Bounds.Top : box.Bounds.Bottom;
+            var gaps = box.Parent!.Children.Where(b => b.Side == box.Side && !drag.Members.Contains(b))
+                .Select(b => before ? edge - b.Bounds.Bottom : b.Bounds.Top - edge).Where(gap => gap > 0);
+            float offset = Math.Min(29 * unit, gaps.DefaultIfEmpty(30 * unit).Min() / 2);
+            cy = edge + (before ? -offset : offset);
+        }
+        drag.Slot = new(cx - 14.5f * unit, cy - 4.5f * unit, 29 * unit, 9 * unit);
+        InvalidateArea(RectangleF.Union(box.Bounds, drag.Slot));
+    }
+
+    void DrawDropConnection(Graphics graphics)
+    {
+        if (topicDrag is not { Destination: { } drop } drag || !boxes.TryGetValue(drop.Target, out var target)) return;
+        float unit = DropUnit;
+        if (drop.Placement == DropPlacement.Child)
+        {
+            using var pen = new Pen(Green, 1.6f * unit);
+            using var outline = Rounded(RectangleF.Inflate(target.Bounds, 3 * unit, 3 * unit), 9);
+            graphics.DrawPath(pen, outline);
+            graphics.DrawLine(pen, drop.Right ? target.Bounds.Right : target.Bounds.Left, MidY(target),
+                              drop.Right ? drag.Slot.Left : drag.Slot.Right, MidY(target));
+        }
+    }
+
+    void DrawInsertionSlot(Graphics graphics)
+    {
+        if (topicDrag is not { Destination: { } drop } drag) return;
+        float unit = DropUnit;
+        using var slot = Rounded(drag.Slot, 3 * unit);
+        using var rim = new Pen(Paper, 4 * unit);
+        graphics.DrawPath(rim, slot);
+        if (drop.Placement == DropPlacement.Child)
+        {
+            using var outline = new Pen(Green, 2 * unit);
+            graphics.DrawPath(outline, slot);
+        }
+        else
+        {
+            using var fill = new SolidBrush(Green);
+            graphics.FillPath(fill, slot);
         }
     }
 
@@ -225,14 +316,14 @@ internal sealed partial class MapCanvas
     {
         if (imageDrag is { } image) { pan=image.Pan; zoom=image.Scale*96f/DeviceDpi; ZoomChanged?.Invoke(); }
         curveDrag=null; imageDrag=null; relationFrom=null; invalidScene=true;
-        floatingDrag=null; pressedFold=null; blankPressed=false; pointerTraveled=false;
+        topicDrag=null; pressedFold=null; blankPressed=false; pointerTraveled=false;
         if (!panDown) Capture=false;
         Cursor=Cursors.Default; Invalidate();
     }
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
-        if (!Capture && (curveDrag is not null || imageDrag is not null || floatingDrag is not null || pressedFold is not null || blankPressed))
+        if (!Capture && (curveDrag is not null || imageDrag is not null || topicDrag is not null || pressedFold is not null || blankPressed))
             CancelGesture();
     }
     void ShowCanvasMenu(MouseEventArgs e)
