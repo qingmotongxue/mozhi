@@ -55,7 +55,7 @@ public class MapItem
         new(ns + type, new XAttribute("id", NewId()), new XElement(ns + "title", title));
 }
 
-public sealed class Sheet : MapItem
+public sealed partial class Sheet : MapItem
 {
     internal Sheet(JsonObject obj) : base(obj) { }
     internal Sheet(XElement elem) : base(elem) { }
@@ -82,7 +82,7 @@ public sealed class Sheet : MapItem
 
 public record TopicRow(Topic Topic, Topic? Parent, string Group, int Depth);
 
-public sealed class Topic : MapItem
+public sealed partial class Topic : MapItem
 {
     internal Topic(JsonObject obj) : base(obj) { }
     internal Topic(XElement elem) : base(elem) { }
@@ -166,8 +166,8 @@ public sealed class Topic : MapItem
                 return Child(notes, "plain")?.Value ?? Child(notes, "html")?.Value ?? "";
             }
             var data = Json["notes"] as JsonObject;
-            if (data?["plain"]?["content"] is JsonValue plain) return plain.ToString();
-            if (data?["ops"]?["ops"] is JsonArray ops)
+            if ((data?["plain"] as JsonObject)?["content"] is JsonValue plain) return plain.ToString();
+            if ((data?["ops"] as JsonObject)?["ops"] is JsonArray ops)
                 return string.Concat(ops.OfType<JsonObject>().Select(op => op["insert"] is JsonValue v ? v.ToString() : "")).TrimEnd('\n');
             if (data?["html"] is JsonObject html && html["content"] is JsonObject body && body["paragraphs"] is JsonArray paragraphs)
             {

@@ -94,17 +94,44 @@ final class MindDocument: NSDocument {
             } catch { completion(error) }
             return
         }
-        autosave(withImplicitCancellability: false) { error in
-            if let error { completion(error); return }
-            // Start new file access after AppKit releases the autosave's file access.
+        guard let original = fileURL, original.deletingPathExtension().lastPathComponent != name else {
+            completion(nil)
+            return
+        }
+        func finishRename(after saveError: Error?) {
+            // AppKit must release any autosave access before the coordinated move.
             RunLoop.main.perform {
                 self.performAsynchronousFileAccess { finishAccess in
-                    let result = self.moveFile(toName: name)
+                    var result = saveError ?? self.moveFile(toName: name)
+                    if let error = result, Self.isWriteDenied(error) {
+                        do {
+                            // Attachments and read-only volumes can be opened without permission to rename their siblings.
+                            // Switch to a complete, writable copy including unsaved edits and embedded assets.
+                            try self.saveNewFile(named: name)
+                            result = nil
+                        } catch { result = error }
+                    }
                     finishAccess()
                     completion(result)
                 }
             }
         }
+        if !FileManager.default.isWritableFile(atPath: original.deletingLastPathComponent().path) {
+            finishRename(after: CocoaError(.fileWriteNoPermission))
+        } else if isDocumentEdited { autosave(withImplicitCancellability: false, completionHandler: finishRename) }
+        else { finishRename(after: nil) }
+    }
+
+    private static func isWriteDenied(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let item = current else { break }
+            if item.domain == NSCocoaErrorDomain,
+               [CocoaError.Code.fileWriteNoPermission.rawValue, CocoaError.Code.fileWriteVolumeReadOnly.rawValue].contains(item.code) { return true }
+            if item.domain == NSPOSIXErrorDomain, [Int(EACCES), Int(EPERM), Int(EROFS)].contains(item.code) { return true }
+            current = item.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private func saveNewFile(named name: String) throws {
@@ -1440,6 +1467,7 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             recentAfterNaming = nil
             return
         }
+        let sourceFolder = model.fileURL?.deletingLastPathComponent().standardizedFileURL
         renamingFile = true
         model.renameFile(to: name) { [weak self] error in
             guard let self else { return }
@@ -1451,6 +1479,8 @@ final class EditorController: NSWindowController, MapCanvasDelegate, NSTableView
             } else if let url = recentAfterNaming {
                 recentAfterNaming = nil
                 openRecent(url)
+            } else if let sourceFolder, let saved = model.fileURL, saved.deletingLastPathComponent().standardizedFileURL != sourceFolder {
+                selectionTip = "原位置无法改名，已将「\(saved.lastPathComponent)」保存到本地导图库。"
             }
             updateStatus()
         }

@@ -45,6 +45,8 @@ public sealed class McpServer
                 ("folded",new { type="boolean" }),("labels",new { type="array", items = new {type="string"} })], "topicId"),
             Operations("add_sheet", [("title",title),("rootTitle",title),("ref",refer)], "title"),
             Operations("rename_sheet", [("title",title)], "title"),
+            Operations("add_boundary", [("topicIds",new { type="array", minItems=1, maxItems=300, items=id }),("title",title)], "topicIds"),
+            Operations("add_relationship", [("fromId",id),("toId",id),("title",title)], "fromId","toId"),
             Operations("delete_topic", [("topicId",id)], "topicId")
         } } };
         var target = Str("打开或新建时返回的文档 ID");
@@ -186,10 +188,15 @@ public sealed class McpServer
         int offset = Math.Max(0, (int?)args["offset"] ?? 0), limit = Math.Clamp((int?)args["limit"] ?? 100, 1, 300);
         var rows = sheet.Walk(root, depth).Where(r => query.Length == 0 || new[] { r.Topic.Title, r.Topic.Notes }.Concat(r.Topic.Labels)
             .Any(text => text.Contains(query, StringComparison.OrdinalIgnoreCase))).ToList();
-        var topics = rows.Skip(offset).Take(limit).Select(r => new { id = r.Topic.Id, parentId = r.Parent?.Id, title = r.Topic.Title, group = r.Group,
-            depth = r.Depth, notes = r.Topic.Notes, labels = r.Topic.Labels, link = r.Topic.Link, folded = r.Topic.Folded, childCount = r.Topic.AllChildren().Count() }).ToList();
+        var topics = rows.Skip(offset).Take(limit).Select(r => new { id = r.Topic.Id, topicId = r.Topic.Id, parentId = r.Parent?.Id, title = r.Topic.Title, group = r.Group,
+            depth = r.Depth, notes = r.Topic.Notes,
+            image = r.Topic.Image is { } img ? new { path=img.Path, width=img.Width, height=img.Height } : null,
+            boundaries = r.Topic.Boundaries.Take(30).Select(b=>new { id=b.Id, title=b.Title, range=b.Attribute("range") }).ToArray(), labels = r.Topic.Labels, link = r.Topic.Link, folded = r.Topic.Folded, childCount = r.Topic.AllChildren().Count() }).ToList();
+        var pageIds=topics.Select(t=>t.id).ToHashSet();
+        var related=sheet.Relationships.Where(r=>pageIds.Contains(r.From)||pageIds.Contains(r.To)).ToList();
         return new { documentId = s.Id, sheetId = sheet.Id, sheetTitle = sheet.Title, rootTopicId = sheet.Root.Id, revision = s.Revision,
-            total = rows.Count, nextOffset = (int?)(offset + topics.Count < rows.Count ? offset + topics.Count : null), topics };
+            total = rows.Count, nextOffset = (int?)(offset + topics.Count < rows.Count ? offset + topics.Count : null), topics,
+            relationshipCount=related.Count, relationships=related.Take(300).Select(r=>new { id=r.Id, title=r.Title, fromId=r.From, toId=r.To }).ToArray() };
     }
 
     static object Edit(Session s, Sheet sheet, JsonObject args)
@@ -206,7 +213,7 @@ public sealed class McpServer
             {
                 var op = node as JsonObject ?? throw new ArgumentException("操作格式无效。");
                 var kind = Required(op, "op");
-                string? topicId = null;
+                string? topicId = null, boundaryId = null, relationshipId = null;
                 switch (kind)
                 {
                     case "add_sheet":
@@ -218,6 +225,15 @@ public sealed class McpServer
                         var parent = op["parentId"] is null ? sheet.Root : Find(Required(op, "parentId")).Topic;
                         parent.Folded = false;
                         topicId = parent.Insert(Required(op, "title")).Id;
+                        break;
+                    case "add_boundary":
+                        if (op["topicIds"] is not JsonArray { Count: >=1 and <=300 } ids) throw new ArgumentException("请选择外框中的主题。");
+                        boundaryId=sheet.AddBoundary(ids.Select(x=>Find(x!.GetValue<string>()).Topic.Id),(string?)op["title"]??"").Id;
+                        break;
+                    case "add_relationship":
+                        var relationship=sheet.Connect(Find(Required(op,"fromId")).Topic.Id,Find(Required(op,"toId")).Topic.Id);
+                        if (op["title"] is JsonValue title) relationship.Title=title.GetValue<string>();
+                        relationshipId=relationship.Id;
                         break;
                     case "delete_topic":
                         var row = Find(Required(op,"topicId"));
@@ -241,7 +257,7 @@ public sealed class McpServer
                     default: throw new ArgumentException("未知操作 " + kind);
                 }
                 if (op["ref"] is not null && topicId is not null) refs.Add(Required(op,"ref"), topicId);
-                results.Add(new { op = kind, sheetId = sheet.Id, topicId });
+                results.Add(new { op = kind, sheetId = sheet.Id, topicId, boundaryId, relationshipId });
             }
             s.Doc.Validate();
         }

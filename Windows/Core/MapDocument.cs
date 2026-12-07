@@ -8,7 +8,7 @@ using System.Xml.Linq;
 
 namespace Mozhi.Core;
 
-public sealed class MapDocument
+public sealed partial class MapDocument
 {
     internal static string ProductVersion => typeof(MapDocument).Assembly.GetName().Version!.ToString(3);
     const int ContentLimit = 48 * 1024 * 1024;
@@ -68,6 +68,7 @@ public sealed class MapDocument
         if (content.Length > ContentLimit) throw new InvalidDataException("导图内容过大。");
         using var data = content.Open();
         doc.LoadContent(data, content.FullName == "content.xml");
+        doc.archivedImageRefs = doc.ImageReferences();
         return doc;
     }
 
@@ -144,6 +145,7 @@ public sealed class MapDocument
 
     public byte[]? ReadAsset(string path, long limit)
     {
+        if (pendingAssets.TryGetValue(path,out var pending)) return pending.Data.Length <= limit ? pending.Data.ToArray() : null;
         if (FilePath is null || !(path.StartsWith("attachments/") || path.StartsWith("resources/"))) return null;
         using var file = File.OpenRead(FilePath);
         using var archive = new ZipArchive(file, ZipArchiveMode.Read);
@@ -185,28 +187,13 @@ public sealed class MapDocument
             {
                 using (var output = new ZipArchive(file, ZipArchiveMode.Create, true))
                 {
-                    if (source is not null)
-                    {
-                        using var original = new ZipArchive(source, ZipArchiveMode.Read, true);
-                        output.Comment = original.Comment;
-                        foreach (var entry in original.Entries)
-                        {
-                            if (entry.FullName == ContentName) continue;
-                            var target = output.CreateEntry(entry.FullName);
-                            target.Comment = entry.Comment;
-                            target.LastWriteTime = entry.LastWriteTime;
-                            target.ExternalAttributes = entry.ExternalAttributes;
-                            using var from = entry.Open();
-                            using var to = target.Open();
-                            from.CopyTo(to);
-                        }
-                    }
-                    else
+                    using var original = source is null ? null : new ZipArchive(source, ZipArchiveMode.Read, true);
+                    WriteResources(output,original);
+                    if (original is null)
                     {
                         var metadata = new JsonObject { ["creator"] = new JsonObject { ["name"] = "墨枝", ["version"] = ProductVersion },
                             ["activeSheetId"] = Sheets[0].Id, ["dataStructureVersion"] = "2" };
                         Write(output, "metadata.json", Encoding.UTF8.GetBytes(metadata.ToJsonString()));
-                        Write(output, "manifest.json", """{"file-entries":{"content.json":{},"metadata.json":{}}}"""u8.ToArray());
                     }
                     Write(output, ContentName, content);
                 }
@@ -217,6 +204,8 @@ public sealed class MapDocument
             File.Move(temporary, path, sameFile || replaceExisting);
             FilePath = path;
             originalDigest = digest;
+            archivedImageRefs = ImageReferences();
+            foreach (var key in pendingAssets.Keys.Where(archivedImageRefs.Contains).ToArray()) pendingAssets.Remove(key);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }

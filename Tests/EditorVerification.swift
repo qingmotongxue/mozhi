@@ -11,6 +11,11 @@ enum EditorVerification {
 
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--windows-roundtrip") {
+                try verifyWindowsRoundTrip(at: folder)
+                print("PASS: macOS opened and edited both Windows files with rich text, boundaries, curves and pictures")
+                exit(EXIT_SUCCESS)
+            }
             if CommandLine.arguments.contains("--topic-inserts") {
                 try verifyTopicInserts(at: folder)
                 print("PASS: Rich notes, labels, and links in the native editor")
@@ -245,6 +250,47 @@ enum EditorVerification {
         }
     }
 
+    private static func verifyWindowsRoundTrip(at folder: URL) throws {
+        for format in ["modern", "legacy"] {
+            let source = folder.appendingPathComponent("parity-\(format).xmind")
+            var book = Workbook()
+            let container = try XMindFile(data: Data(contentsOf: source), workbook: &book)
+            let root = book.sheets[0].root
+            guard let topic = root.children().first(where: { $0.title == "双端笔记" }),
+                  let imgPath = topic.imagePath, let bytes = container.imageData(at: imgPath),
+                  let decoded = NSImage(data: bytes), decoded.size.width > 0,
+                  var image = topic["image"] as? MapObject, image["width"] as? Double == 160,
+                  var boundaries = root["boundaries"] as? [MapObject],
+                  let frame = boundaries.firstIndex(where: { $0.title == "跨端外框" }) else {
+                throw Failure("Windows \(format) image or boundary is missing in the native editor")
+            }
+            var relations = book.sheets[0].relationships
+            guard let arc = relations.firstIndex(where: { $0.title == "跨端关联" }),
+                  RelationshipControls.point(in: relations[arc], at: 0) == CGPoint(x: 87, y: -42),
+                  RelationshipControls.point(in: relations[arc], at: 1) == CGPoint(x: -60, y: 31) else {
+                throw Failure("Windows \(format) relationship is missing its editable control points")
+            }
+            let note = NSMutableAttributedString(attributedString: TopicNotes.text(in: topic))
+            let styled = TopicNotes.styles(note.attributes(at: 2, effectiveRange: nil))
+            try expect(note.string == "编辑参考\n• 要点\n1. 执行" &&
+                       TopicNotes.styles(note.attributes(at: 0, effectiveRange: nil))["bold"] as? Bool == true &&
+                       styled["link"] as? String == "https://example.org/notes" && styled["italic"] as? Bool == true &&
+                       styled["underline"] as? Bool == true, "Editable Windows note, \(format)")
+            note.insert(NSAttributedString(string: "已复核", attributes: TopicNotes.textStyle(["underline": true])), at: 4)
+            image["width"] = 212.0; image["height"] = 212.0
+            book.edit(topic.id, in: 0) { item in
+                item["image"] = image
+                item["notes"] = TopicNotes.record(note, previous: item["notes"] as? MapObject)
+            }
+            boundaries[frame]["title"] = "Mac 外框"
+            book.edit(root.id, in: 0) { $0["boundaries"] = boundaries }
+            relations[arc]["title"] = "Mac 关联"
+            relations[arc]["controlPoints"] = RelationshipControls(first: CGPoint(x: 99, y: -42), second: CGPoint(x: -60, y: 31)).data
+            book.sheets[0]["relationships"] = relations
+            try container.encode(book).write(to: folder.appendingPathComponent("mac-return-\(format).xmind"), options: .atomic)
+        }
+    }
+
     private static func verifyRecentFiles(at folder: URL) throws {
         let manager = FileManager.default
         let fixtureID = mapID()
@@ -311,6 +357,46 @@ enum EditorVerification {
                    recent.filter { $0.url == legacy }.count == 1, "Recent opens sort first and legacy library entries are deduplicated")
         try expect(recent.contains { $0.url == moved && $0.matches("归档") && $0.matches("排期") } &&
                    !recent.contains { $0.url == renamed }, "A moved map can be found by its new location or name")
+
+        let inbox = external.appendingPathComponent("只读附件", isDirectory: true)
+        try manager.createDirectory(at: inbox, withIntermediateDirectories: false)
+        let attachment = inbox.appendingPathComponent("项目：上线计划（草稿）.xmind")
+        let original = try Data(contentsOf: legacy)
+        try original.write(to: attachment)
+        let newTitle = "上线计划-" + fixtureID
+        let localCopy = library.appendingPathComponent(newTitle + ".xmind")
+        defer {
+            try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: inbox.path)
+            try? manager.removeItem(at: localCopy)
+        }
+        try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: inbox.path)
+        let locked = try MindDocument(contentsOf: attachment, ofType: type)
+        controller.addDocument(locked)
+        defer { locked.close() }
+        locked.change("编辑附件") { workbook in
+            var edited = workbook.sheets[0].root
+            edited["title"] = "改名前的最新内容"
+            workbook.sheets[0]["rootTopic"] = edited
+            return true
+        }
+        let editor = locked.attachEditor()
+        editor.renameFile()
+        let input = editor.surface.documentNameField
+        input.stringValue = newTitle
+        (input.currentEditor() as? NSTextView)?.string = newTitle
+        editor.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: input))
+        let renameDeadline = Date().addingTimeInterval(6)
+        while locked.fileURL?.standardizedFileURL != localCopy && Date() < renameDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+        }
+        try expect(input.isHidden && editor.surface.documentName.accessibilityLabel() == newTitle &&
+                   editor.surface.status.stringValue.contains("本地导图库"), "Toolbar and destination after renaming a read-only attachment")
+        var reopened = Workbook()
+        _ = try XMindFile(data: Data(contentsOf: localCopy), workbook: &reopened)
+        let sourceAfterRename = try Data(contentsOf: attachment)
+        try expect(locked.fileURL?.standardizedFileURL == localCopy && reopened.sheets[0].root.title == "改名前的最新内容"
+                   && sourceAfterRename == original && files().first?.url == localCopy,
+                   "Naming a read-only attachment opens the writable, current copy and records it in Recents")
     }
 
     private static func verifyRecentSidebar(at folder: URL) throws {

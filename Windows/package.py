@@ -41,13 +41,17 @@ def main():
         subprocess.run([
             "dotnet", "publish", str(project / "Mozhi.Windows.csproj"), "-c", "Release", "-r", "win-x64",
             "--self-contained", "true", "-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true",
-            "-p:EnableCompressionInSingleFile=true", "-p:DebugType=None", "-p:DebugSymbols=false",
+            "-p:IncludeAllContentForSelfExtract=true", "-p:EnableCompressionInSingleFile=true", "-p:DebugType=None", "-p:DebugSymbols=false",
             "-p:UseSharedCompilation=false", "-m:1", "--output", str(published),
         ], check=True)
         deps = project / "bin/Release/net10.0-windows/win-x64/Mozhi.deps.json"
         package = work / final.name
         with ZipFile(package, "w", ZIP_DEFLATED, compresslevel=5) as archive:
-            archive.write(published / "Mozhi.exe", "Mozhi.exe")
+            if not (published / "Mozhi.exe").is_file():
+                raise RuntimeError("Missing Windows executable")
+            for path in sorted(published.rglob("*")):
+                if path.is_file() and path.suffix.lower() != ".pdb":
+                    archive.write(path, path.relative_to(published).as_posix())
             archive.write(project / "README.md", "使用说明.md")
             archive.write(repo / "LICENSE", "LICENSE.txt")
             for path, name in runtime_notices(project, deps):

@@ -1,0 +1,108 @@
+using System.Drawing;
+using System.IO.Compression;
+using System.Text.Json.Nodes;
+using System.Xml.Linq;
+using Mozhi.Core;
+
+internal static class ParityChecks
+{
+    static readonly byte[] Png=Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQzvIHAAGQAN3PcLMiAAAAAElFTkSuQmCC");
+    static void Check(bool valid,string message) { if (!valid) throw new InvalidDataException(message); }
+    static RichNote Note()
+    {
+        var result=new RichNote();
+        var first=new NoteLine(); first.Append("编辑",new(Bold:true)); first.Append("参考",new(Italic:true,Underline:true,Link:"https://example.org/notes"));
+        var bullet=new NoteLine { ListKind="bullet" }; bullet.Append("要点",new());
+        var ordered=new NoteLine { ListKind="ordered" }; ordered.Append("执行",new());
+        result.Lines.AddRange([first,bullet,ordered]); return result;
+    }
+    public static void Run(string fixtures,string output)
+    {
+        foreach (string format in new[]{"modern","legacy"})
+        {
+            string file=Path.Combine(output,"parity-"+format+".xmind");
+            var doc=MapDocument.Open(Path.Combine(fixtures,format+"-original.xmind")); var sheet=doc.Sheets[0];
+            var root=sheet.Root; var a=root.Insert("双端笔记"); var b=root.Insert("关联目标");
+            var note=Note(); a.SetRichNote(note);
+            string path=doc.ImportImage(a,Png,"image/png",1,1);
+            Check(a.Image?.Width==1 && doc.ReadAsset(path,1000)!.SequenceEqual(Png),"pending image before save");
+            a.ResizeImage(new(160,160));
+            var frame=sheet.AddBoundary([a.Id,b.Id],"分组草稿");
+            frame.Title="跨端外框";
+            var rel=sheet.Connect(a.Id,b.Id); rel.Title="跨端关联";
+            var handles=new CurveHandles(new(87,-42),new(-60,31)); rel.SetHandles(handles);
+            Check(sheet.Connect(a.Id,b.Id).Id==rel.Id,"existing relationship");
+            try { sheet.AddBoundary([root.Id,a.Id]); throw new Exception("invalid selection accepted"); } catch(ArgumentException) {}
+            var oldRange=frame.Range!.Value;
+            var before=root.Insert("插入在框前",root.Children()[0]);
+            Check(frame.Range!.Value.First==oldRange.First+1,"sibling range on insert");
+            doc.DeleteTopic(sheet,sheet.Find(before.Id));
+            Check(frame.Range==oldRange,"boundary restored after deleting preceding sibling");
+            doc.Save(file);
+            doc=MapDocument.Open(file); sheet=doc.Sheets[0]; a=sheet.Find(a.Id).Topic;
+            Check(note.SameAs(a.ReadRichNote()) && a.Notes==note.PlainText,"note styles, link, lists and plain fallback");
+            var unchanged=doc.Snapshot(); a.SetRichNote(note);
+            Check(doc.Snapshot().SequenceEqual(unchanged),"reapplying note preserves original markup");
+            var restored=sheet.Relationships.Single(x=>x.Id==rel.Id);
+            Check(restored.From==a.Id && restored.To==b.Id && restored.GetHandle(0)==handles.First && restored.GetHandle(1)==handles.Second,"relationship geometry");
+            Check(doc.ReadAsset(path,1024)!.SequenceEqual(Png) && a.Image?.Width==160 && a.Image?.Height==160,"image data/dimensions");
+            Check(sheet.Root.Boundaries.Single(x=>x.Id==frame.Id).Title=="跨端外框","boundary title");
+            Manifest(file,path,format,true);
+            var keep=doc.Snapshot(); doc.RetainHistoryAssets(doc.ImageReferences());
+            a.RemoveImage(); restored.Remove(); sheet.Root.Boundaries.Single(x=>x.Id==frame.Id).Remove();
+            var removed=doc.Snapshot();
+            var historyFile=Path.Combine(output,"history-"+format+".xmind");
+            doc.Save(historyFile);
+            Manifest(historyFile,path,format,false);
+            doc.Restore(keep); doc.Save(historyFile);
+            Check(MapDocument.Open(historyFile).ReadAsset(path,1024)!.SequenceEqual(Png),"undo restores archived image after save");
+            Manifest(historyFile,path,format,true);
+            doc.Restore(removed); doc.Save(historyFile); Manifest(historyFile,path,format,false);
+            var check=MapDocument.Open(historyFile);
+            Check(check.Sheets[0].Find(a.Id).Topic.Image is null && check.Sheets[0].Relationships.All(r=>r.Id!=rel.Id),"redo removes annotation and image only");
+            Console.WriteLine("PASS "+format+" editable rich notes, boundaries, curves, binary image/manifest and undo after saving");
+        }
+        var imported=MapDocument.Create();
+        var plain=JsonNode.Parse(imported.Snapshot())!.AsArray();
+        plain[0]!["rootTopic"]!["notes"]=new JsonObject { ["realHTML"]="<ul><li><p><b>已有格式</b></p></li></ul>" };
+        imported.Restore(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(plain));
+        var importedNote=imported.Sheets[0].Root.ReadRichNote();
+        Check(importedNote.Lines.Count==1 && importedNote.Lines[0].ListKind=="bullet" && importedNote.Lines[0].Runs[0].Style.Bold,"nested XHTML list paragraph");
+        foreach(float aspect in new[]{.4f,1f,15f})
+        {
+            SizeF text=new(144,55), available=new(570,260), image=new(150,150*aspect);
+            foreach(int sign in new[]{-1,1})
+            {
+                var small=ImageSizing.Drag(image,text,available,1.5f,new(-10_000*sign,-10_000*sign),sign,sign);
+                var large=ImageSizing.Drag(image,text,available,1.5f,new(10_000*sign,10_000*sign),sign,sign);
+                Check(Math.Abs(small.Size.Width-144)<.01 && Math.Abs(large.Size.Height/large.Size.Width-aspect)<.001,"minimum and aspect");
+                Check((large.Size.Width+22)*large.Scale<=available.Width+.01 && (large.Size.Height+61)*large.Scale<=available.Height+.01,"canvas maximum");
+            }
+        }
+        Console.WriteLine("PASS image resize bounds, portrait and landscape");
+    }
+
+    static void Manifest(string file,string path,string format,bool present)
+    {
+        using var zip=ZipFile.OpenRead(file);
+        Check((zip.GetEntry(path) is not null)==present,"archive image membership");
+        Check(zip.Entries.Select(e=>e.FullName).Distinct().Count()==zip.Entries.Count,"duplicate ZIP members");
+        using var stream=zip.GetEntry(format=="modern"?"manifest.json":"META-INF/manifest.xml")!.Open();
+        string? mime=format=="modern"?JsonNode.Parse(stream)!["file-entries"]![path]?["media-type"]?.ToString():
+            (string?)XDocument.Load(stream).Descendants().FirstOrDefault(e=>(string?)e.Attribute("full-path")==path)?.Attribute("media-type");
+        Check(mime==(present?"image/png":null),"resource manifest");
+    }
+    public static void CheckMacReturn(string dir)
+    {
+        foreach (var format in new[]{"modern","legacy"})
+        {
+            var doc=MapDocument.Open(Path.Combine(dir,"mac-return-"+format+".xmind")); var sheet=doc.Sheets[0];
+            var topic=sheet.Root.Children().Single(t=>t.Title=="双端笔记"); var rich=topic.ReadRichNote();
+            var expected=Note(); expected.Lines[0].Append("已复核",new(Underline:true));
+            Check(expected.SameAs(rich),"Mac rich note return, "+format+" "+rich.PlainText);
+            Check(topic.Image is { Width:212,Height:212 } img && doc.ReadAsset(img.Path,1024)!.SequenceEqual(Png),"Mac image return");
+            Check(sheet.Root.Boundaries.Any(b=>b.Title=="Mac 外框") && sheet.Relationships.Any(r=>r.Title=="Mac 关联" && r.GetHandle(0)==new PointF(99,-42)),"Mac annotations return");
+        }
+        Console.WriteLine("PASS Windows reread of macOS-edited notes, boundaries, curves and images in both formats");
+    }
+}

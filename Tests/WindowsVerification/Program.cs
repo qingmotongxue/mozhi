@@ -8,6 +8,7 @@ if (args is ["--mcp"])
     new McpServer().Run(Console.In, Console.Out);
     return;
 }
+if (args is ["--mac-return",var roundtrip]) { ParityChecks.CheckMacReturn(roundtrip); return; }
 if (args.Length != 2) throw new ArgumentException("Usage: WindowsVerification <fixtures> <output>");
 var fixtures = Path.GetFullPath(args[0]);
 var output = Directory.CreateDirectory(Path.GetFullPath(args[1])).FullName;
@@ -50,6 +51,7 @@ foreach (var type in new[] { "modern","legacy" })
     }
     Console.WriteLine($"PASS {type}: reopen, rich-note preservation, attachment, labels, link, extra sheet and untouched ZIP members");
 }
+ParityChecks.Run(fixtures,output);
 var large=MapDocument.Open(Path.Combine(fixtures,"large-3021.xmind"));
 Check(large.Sheets[0].Walk().Count()==3021,"large map");
 Console.WriteLine("PASS 3,021 topics");
@@ -70,7 +72,7 @@ Request(1,"initialize",new { protocolVersion="2025-11-25" });
 Tool(2,"open_document",new { path=Path.Combine(fixtures,"modern-original.xmind") });
 Tool(3,"edit_map",new {operations=new object[]{new {op="add_topic",title="临时主题"},new {op="delete_topic",topicId="root-a"}}});
 Tool(4,"read_map",new { query="临时主题" });
-Tool(5,"edit_map",new {expectedRevision=0,operations=new object[]{new {op="add_topic",title="MCP 编辑",@ref="new"},new {op="update_topic",topicId="$new",notes="备注",labels=new[]{"标签"},link="xmind:#right"}}});
+Tool(5,"edit_map",new {expectedRevision=0,operations=new object[]{new {op="add_topic",title="MCP 编辑",@ref="new"},new {op="update_topic",topicId="$new",notes="备注",labels=new[]{"标签"},link="xmind:#right"},new { op="add_boundary",topicIds=new[]{"$new"},title="MCP 外框" },new { op="add_relationship",fromId="$new",toId="right",title="MCP 关联" }}});
 Tool(6,"read_map",new { query="标签", limit=1 });
 Tool(7,"save_document",new { path=Path.Combine(output,"windows-mcp-saved.xmind") });
 Tool(8,"close_document",new{});
@@ -78,6 +80,7 @@ using var sink=new StringWriter(); new McpServer().Run(new StringReader(string.J
 var replies=sink.ToString().Split('\n',StringSplitOptions.RemoveEmptyEntries).Select(line=>JsonNode.Parse(line)!["result"]!).ToArray();
 Check(replies[2]["isError"]!.GetValue<bool>() && replies[3]["structuredContent"]!["total"]!.GetValue<int>()==0,"MCP batch rollback");
 Check(replies[4]["structuredContent"]!["revision"]!.GetValue<int>()==1 && replies[5]["structuredContent"]!["total"]!.GetValue<int>()>=1,"MCP edit/read");
+Check(replies[4]["structuredContent"]!["results"]![2]!["boundaryId"] is not null && replies[5]["structuredContent"]!["relationships"]!.AsArray().Any(r=>r?["title"]?.ToString()=="MCP 关联"),"MCP boundary and relationship edits");
 Check(replies[6]["structuredContent"]!["dirty"]!.GetValue<bool>()==false && replies[7]["structuredContent"]!["closed"]!.GetValue<bool>(),"MCP save & close");
 Check(MapDocument.Open(Path.Combine(output,"windows-mcp-saved.xmind")).Sheets[0].Walk().Any(r=>r.Topic.Title=="MCP 编辑" && r.Topic.Link=="xmind:#right"),"MCP disk content");
 Console.WriteLine("PASS MCP initialize, open, transactional edit, rollback, read, save and close");

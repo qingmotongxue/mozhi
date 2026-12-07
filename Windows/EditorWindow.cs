@@ -4,7 +4,7 @@ using Mozhi.Core;
 
 namespace Mozhi.Windows;
 
-internal sealed class EditorWindow : Form
+internal sealed partial class EditorWindow : Form
 {
     static readonly Color Paper = Color.FromArgb(250,250,246), Ink = Color.FromArgb(32,55,46), Green = Color.FromArgb(35,106,79);
     static readonly string RecentPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Mozhi", "recent.json");
@@ -12,10 +12,8 @@ internal sealed class EditorWindow : Form
     readonly TreeView outline = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, HideSelection = false, ShowLines = false, FullRowSelect = true, ItemHeight = 25 };
     readonly ListBox recent = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, IntegralHeight = false, DisplayMember = "Label" };
     readonly Panel inspector = new() { Dock = DockStyle.Right, Width = 264, BackColor = Paper, Visible = false };
-    readonly TextBox note = new() { Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, AcceptsReturn = true };
+    readonly RichNoteEditor note = new();
     readonly TextBox tags = new() { Dock = DockStyle.Fill }, link = new() { Dock = DockStyle.Fill };
-    readonly Label richHint = new() { AutoSize = true, MaximumSize = new Size(230,0), ForeColor = SystemColors.GrayText };
-    readonly Button enablePlain = new() { Text = "改为纯文本编辑", AutoSize = true, FlatStyle = FlatStyle.Flat };
     readonly FlowLayoutPanel tabs = new() { Dock = DockStyle.Fill, AutoScroll = true, WrapContents = false, Padding = new Padding(5,3,0,0) };
     readonly Label zoomLabel = new() { Text = "100%", AutoSize = true, Margin = new Padding(4,9,4,0) };
     readonly Label feedback = new() { AutoSize = true, ForeColor = Green, Margin = new Padding(8,9,0,0) };
@@ -25,10 +23,11 @@ internal sealed class EditorWindow : Form
     readonly List<State> undo = [], redo = [];
     readonly TabControl sideTabs = new() { Dock = DockStyle.Left, Width = 205, AccessibleName = "导航" };
     MapDocument doc = MapDocument.Create();
-    string sheetId = "", selected = "", shownId = "", initialTags = "", initialLink = "", initialNote = "";
+    string sheetId = "", selected = "", shownId = "", initialTags = "", initialLink = "";
+    RichNote initialNote = new();
     int serial, revision, savedRevision;
     bool rebuilding;
-    record State(byte[] Content, string Sheet, string Topic, int Revision);
+    record State(byte[] Content, string Sheet, string Topic, int Revision, HashSet<string> Images);
     record RecentFile(string Path) { public string Label => System.IO.Path.GetFileNameWithoutExtension(Path); }
 
     public EditorWindow(string? startup)
@@ -78,6 +77,7 @@ internal sealed class EditorWindow : Form
         var layoutButton=ButtonFor("布局",()=>{ });
         layoutButton.Click+=(_,_)=>layouts.Show(layoutButton,new Point(0,layoutButton.Height));
         tool.Controls.Add(layoutButton);
+        BuildInsertTools(tool);
         Tool("主题信息",()=>ShowInspector(!inspector.Visible)); Tool("撤销",()=>History(undo,redo)); Tool("重做",()=>History(redo,undo));
         Tool("AI 连接",CopyConfiguration); tool.Controls.Add(feedback);
         clearFeedback.Tick += (_,_) => { clearFeedback.Stop(); feedback.Text = ""; };
@@ -105,6 +105,7 @@ internal sealed class EditorWindow : Form
         menu.Items.Add("添加同级主题",null,(_,_)=>Add(true));
         menu.Items.Add("重命名",null,(_,_)=>canvas.BeginRename());
         menu.Items.Add("主题信息",null,(_,_)=>ShowInspector(true));
+        AddInsertItems(menu);
         menu.Items.Add("删除主题",null,(_,_)=>Delete());
         outline.NodeMouseClick += (_,e) => { if (e.Button == MouseButtons.Right) outline.SelectedNode = e.Node; };
         outline.ContextMenuStrip=menu;
@@ -116,7 +117,7 @@ internal sealed class EditorWindow : Form
 
     void BuildInspector()
     {
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 12 };
+        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 10 };
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         void AddRow(Control c, int row, bool fill = false)
         {
@@ -124,13 +125,12 @@ internal sealed class EditorWindow : Form
             c.Margin = new Padding(0,3,0,3); panel.Controls.Add(c,0,row);
         }
         Label Caption(string text) => new() { Text=text, AutoSize=true, ForeColor=Ink };
-        AddRow(Caption("主题笔记"),0); AddRow(note,1,true); AddRow(richHint,2); AddRow(enablePlain,3);
-        enablePlain.Click += (_,_) => { note.ReadOnly = false; enablePlain.Visible = false; richHint.Text = "修改正文后，将以纯文本保存此笔记。"; note.Focus(); };
-        AddRow(Caption("标签（用逗号分隔）"),4); AddRow(tags,5);
-        AddRow(Caption("主题链接"),6); AddRow(link,7);
+        AddRow(Caption("主题笔记"),0); AddRow(note,1,true);
+        AddRow(Caption("标签（用逗号分隔）"),2); AddRow(tags,3);
+        AddRow(Caption("主题链接"),4); AddRow(link,5);
         var linkActions = new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Fill, WrapContents=true };
         linkActions.Controls.Add(ButtonFor("文件…",()=>PickLink(false))); linkActions.Controls.Add(ButtonFor("文件夹…",()=>PickLink(true)));
-        linkActions.Controls.Add(ButtonFor("打开目标",OpenLink)); AddRow(linkActions,8);
+        linkActions.Controls.Add(ButtonFor("打开目标",OpenLink)); AddRow(linkActions,6);
         var topicTarget = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName="选择链接目标主题" };
         topicTarget.DropDown += (_,_) => {
             topicTarget.BeginUpdate(); topicTarget.Items.Clear();
@@ -138,8 +138,8 @@ internal sealed class EditorWindow : Form
             topicTarget.EndUpdate();
         };
         topicTarget.SelectionChangeCommitted += (_,_)=> { if (topicTarget.SelectedItem is LinkTarget target) link.Text="xmind:#"+target.Id; };
-        AddRow(Caption("链接到导图中的主题"),9); AddRow(topicTarget,10);
-        AddRow(ButtonFor("完成",()=>ShowInspector(false),true),11);
+        AddRow(Caption("链接到导图中的主题"),7); AddRow(topicTarget,8);
+        AddRow(ButtonFor("完成",()=>ShowInspector(false),true),9);
         inspector.Controls.Add(panel);
     }
     record LinkTarget(string Sheet,string Title,string Id) { public override string ToString() => $"{Sheet}  ·  {Title}"; }
@@ -232,6 +232,7 @@ internal sealed class EditorWindow : Form
     void SelectTopic(string id,bool center)
     {
         if (rebuilding || !CommitInputs()) return;
+        if (center) canvas.ClearObjectSelection();
         var row = Current.Find(id);
         if (center)
         {
@@ -256,36 +257,36 @@ internal sealed class EditorWindow : Form
         if (!inspector.Visible) { shownId=""; return; }
         var t=ActiveTopic;
         shownId=t.Id;
-        initialNote=t.Notes; initialTags=string.Join("，",t.Labels); initialLink=t.Link;
-        note.Text=initialNote.ReplaceLineEndings(Environment.NewLine); tags.Text=initialTags; link.Text=initialLink;
-        note.ReadOnly=t.HasRichNotes; enablePlain.Visible=t.HasRichNotes; richHint.Visible=t.HasRichNotes;
-        richHint.Text="此笔记带有富文本格式。";
+        initialNote=t.ReadRichNote(); initialTags=string.Join("，",t.Labels); initialLink=t.Link;
+        note.LoadNote(initialNote); tags.Text=initialTags; link.Text=initialLink;
         foreach (var combo in inspector.Controls.OfType<TableLayoutPanel>().SelectMany(p => p.Controls.OfType<ComboBox>())) combo.SelectedIndex=-1;
     }
     void ShowInspector(bool visible)
     {
         if (!CommitInputs()) return;
         inspector.Visible=visible; ShowDetails();
-        if (visible) note.Focus(); else canvas.Focus();
+        if (visible) note.FocusText(); else canvas.Focus();
     }
     bool CommitInputs()
     {
         if (rebuilding) return true;
         canvas.FinishTitle(true);
         if (!inspector.Visible || shownId.Length==0) return true;
-        var noteText=note.Text.ReplaceLineEndings("\n"); var labelText=tags.Text; var href=link.Text.Trim();
-        bool changeNote=!note.ReadOnly && noteText!=initialNote.ReplaceLineEndings("\n"), changeLabels=labelText!=initialTags, changeLink=href!=initialLink;
+        if (!note.FinishLink()) return false;
+        var noteValue=note.Modified ? note.ReadNote() : initialNote; var labelText=tags.Text; var href=link.Text.Trim();
+        bool changeNote=note.Modified && !noteValue.SameAs(initialNote), changeLabels=labelText!=initialTags, changeLink=href!=initialLink;
         if (!changeNote && !changeLabels && !changeLink) return true;
         if (changeLink && !Topic.SupportedLink(href)) { Notice("请填写网址、文件 URI 或主题链接。"); link.Focus(); return false; }
         var t=Current.Find(shownId).Topic;
         return Change(()=>{
-            if (changeNote) t.Notes=noteText;
+            if (changeNote) t.SetRichNote(noteValue);
             if (changeLabels) t.Labels=labelText.Split([',','，','、',';','；','\r','\n'],StringSplitOptions.RemoveEmptyEntries);
             if (changeLink) t.ReplaceLink(href);
         });
     }
 
-    State Snapshot() => new(doc.Snapshot(),sheetId,selected,revision);
+    State Snapshot() => new(doc.Snapshot(),sheetId,selected,revision,doc.ImageReferences());
+    void RetainImages() => doc.RetainHistoryAssets(undo.Concat(redo).SelectMany(s=>s.Images));
     static void Push(List<State> list,State state)
     {
         list.Add(state);
@@ -297,7 +298,7 @@ internal sealed class EditorWindow : Form
         var before=Snapshot();
         try { action(); doc.Validate(); }
         catch(Exception e) { Restore(before); ShowDocument(); Error(e); return false; }
-        Push(undo,before); redo.Clear(); revision=++serial;
+        Push(undo,before); redo.Clear(); revision=++serial; RetainImages();
         ShowDocument(reset);
         return true;
     }
@@ -305,7 +306,7 @@ internal sealed class EditorWindow : Form
     {
         if (!CommitInputs() || from.Count==0) return;
         Push(to,Snapshot()); var state=from[^1]; from.RemoveAt(from.Count-1);
-        var old=sheetId; Restore(state); ShowDocument(sheetId!=old);
+        var old=sheetId; Restore(state); RetainImages(); ShowDocument(sheetId!=old);
     }
 
     void Add(bool sibling)
@@ -471,15 +472,18 @@ internal sealed class EditorWindow : Form
         switch(keys)
         {
             case Keys.Tab: Add(false); return true;
-            case Keys.Enter: Add(true); return true;
+            case Keys.Enter: if (!canvas.Focused || !canvas.RenameSelectedObject()) Add(true); return true;
             case Keys.F2: case Keys.Space: canvas.BeginRename(); return true;
-            case Keys.Delete: Delete(); return true;
+            case Keys.Delete: if (!canvas.Focused || !canvas.DeleteObject()) Delete(); return true;
+            case Keys.Escape: canvas.CancelGesture(); return true;
+            case Keys.Control|Keys.V: if (canvas.Focused && PasteImage()) return true; break;
             case Keys.Control|Keys.Z: History(undo,redo); return true;
             case Keys.Control|Keys.Y: History(redo,undo); return true;
             case Keys.Control|Keys.Add: case Keys.Control|Keys.Oemplus: canvas.ChangeZoom(1.15f); return true;
             case Keys.Control|Keys.Subtract: case Keys.Control|Keys.OemMinus: canvas.ChangeZoom(1/1.15f); return true;
-            default: return base.ProcessCmdKey(ref msg,keys);
+            default: break;
         }
+        return base.ProcessCmdKey(ref msg,keys);
     }
     protected override void Dispose(bool disposing) { if (disposing) clearFeedback.Dispose(); base.Dispose(disposing); }
 }

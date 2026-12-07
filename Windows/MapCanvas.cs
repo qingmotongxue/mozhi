@@ -15,7 +15,7 @@ internal sealed class InlineTitle : TextBox
     }
 }
 
-internal sealed class MapCanvas : Control
+internal sealed partial class MapCanvas : Control
 {
     sealed class Box(Topic topic, int level, int color)
     {
@@ -23,7 +23,8 @@ internal sealed class MapCanvas : Control
         public readonly int Level = level, Color = color;
         public readonly List<Box> Children = [];
         public string Title = "", Labels = "";
-        public float Width, Height, TitleHeight, Span;
+        public float Width, Height, TitleHeight, Span, Before, After;
+        public SizeF TextSize;
         public (string Path, float Width, float Height)? Image;
         public int Hidden, Side = 1;
         public RectangleF Bounds;
@@ -41,6 +42,7 @@ internal sealed class MapCanvas : Control
     MapDocument? document;
     readonly Dictionary<string, Bitmap?> pictures = [];
     readonly Queue<string> pictureOrder = [];
+    long cachedPixels;
     Sheet? sheet;
     string selected = "";
     Box? root;
@@ -74,6 +76,7 @@ internal sealed class MapCanvas : Control
 
     public void Display(MapDocument doc, Sheet value, string selectedId, bool reset)
     {
+        if (document != doc || sheet?.Id != value.Id) ClearObjectSelection();
         if (document != doc) { ClearPictures(); document = doc; }
         sheet = value; selected = selectedId; invalidScene = true;
         if (reset) { zoom = 1; pan = PointF.Empty; ZoomChanged?.Invoke(); }
@@ -109,10 +112,11 @@ internal sealed class MapCanvas : Control
         var labels = b.Labels == "" ? SizeF.Empty : g.MeasureString(b.Labels, smallFont, new SizeF(maxWidth, 1_000_000), centered);
         b.Width = Math.Max(level == 0 ? 144 : 78, (float)Math.Ceiling(Math.Max(text.Width, labels.Width)) + 28);
         b.Height = Math.Max(level == 0 ? 55 : 34, b.TitleHeight + (labels.IsEmpty ? 0 : labels.Height + 3) + 15);
+        b.TextSize = new(b.Width,b.Height);
         if (t.Image is { } image)
         {
-            float scale = Math.Min(1, Math.Min(350 / image.Width, 240 / image.Height));
-            b.Image = (image.Path, Math.Max(1,image.Width*scale), Math.Max(1,image.Height*scale));
+            var size = imageDrag is { } drag && drag.Id == t.Id ? drag.Size : new SizeF(Math.Clamp(image.Width,1,100_000),Math.Clamp(image.Height,1,100_000));
+            b.Image = (image.Path,size.Width,size.Height);
             b.Width = Math.Max(b.Width,b.Image.Value.Width+22);
             b.Height += b.Image.Value.Height+6;
         }
@@ -121,22 +125,24 @@ internal sealed class MapCanvas : Control
         else
             for (int i = 0; i < children.Count; i++)
                 b.Children.Add(Measure(g, children[i].Child, level + 1, level == 0 ? i % Branch.Length : color));
+        ReserveBoundarySpace(b);
         b.Span = Math.Max(b.Height, Span(b.Children));
         return b;
     }
 
-    static float Span(List<Box> children) => children.Sum(c => c.Span) + Math.Max(0, children.Count - 1) * 15;
+    static float Span(List<Box> children) => children.Sum(c => c.Before+c.Span+c.After) + Math.Max(0, children.Count - 1) * 15;
     void Place(Box parent, List<Box> children, int side)
     {
         float top = MidY(parent) - Span(children) / 2;
         foreach (var child in children)
         {
+            top += child.Before;
             float x = side > 0 ? parent.Bounds.Right + 64 : parent.Bounds.Left - 64 - child.Width;
             child.Side = side;
             child.Bounds = new RectangleF(x, top + (child.Span - child.Height) / 2, child.Width, child.Height);
             lines.Add((parent, child));
             Place(child, child.Children, side);
-            top += child.Span + 15;
+            top += child.Span + child.After + 15;
         }
     }
 
@@ -151,6 +157,7 @@ internal sealed class MapCanvas : Control
             _ => root.Topic.RightCount(root.Children.Count) };
         Place(root, root.Children.GetRange(0, right), 1);
         Place(root, root.Children.GetRange(right, root.Children.Count - right), -1);
+        BuildAnnotations(g);
         invalidScene = false;
     }
 
@@ -168,7 +175,7 @@ internal sealed class MapCanvas : Control
     void ClearPictures()
     {
         foreach (var picture in pictures.Values) picture?.Dispose();
-        pictures.Clear(); pictureOrder.Clear();
+        pictures.Clear(); pictureOrder.Clear(); cachedPixels=0;
     }
     Bitmap? Picture(string path)
     {
@@ -176,19 +183,26 @@ internal sealed class MapCanvas : Control
         Bitmap? preview = null;
         try
         {
-            if (document?.ReadAsset(path, 16 * 1024 * 1024) is { } data)
+            if (document?.ReadAsset(path, MapDocument.ImageLimit) is { } data)
             {
                 using var stream = new MemoryStream(data, false);
                 using var image = Image.FromStream(stream);
                 if ((long)image.Width * image.Height <= 50_000_000)
                 {
-                    float scale = Math.Min(1, 640f / Math.Max(image.Width,image.Height));
+                    EditorWindow.OrientImage(image);
+                    float scale = Math.Min(1, 1536f / Math.Max(image.Width,image.Height));
                     preview = new Bitmap(image,Math.Max(1,(int)(image.Width*scale)),Math.Max(1,(int)(image.Height*scale)));
                 }
             }
         }
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException) { }
-        if (pictureOrder.Count >= 32) { var oldest = pictureOrder.Dequeue(); pictures[oldest]?.Dispose(); pictures.Remove(oldest); }
+        long pixels=preview is null?0:(long)preview.Width*preview.Height;
+        while (pictureOrder.Count>0 && (pictureOrder.Count>=24 || cachedPixels+pixels>6_000_000))
+        {
+            string oldest=pictureOrder.Dequeue();
+            if (pictures.Remove(oldest,out var old) && old is not null) { cachedPixels-=(long)old.Width*old.Height; old.Dispose(); }
+        }
+        cachedPixels+=pixels;
         pictures[path] = preview; pictureOrder.Enqueue(path);
         return preview;
     }
@@ -204,6 +218,7 @@ internal sealed class MapCanvas : Control
         var center = Center;
         g.TranslateTransform(center.X, center.Y); g.ScaleTransform(ScaleFactor, ScaleFactor);
         var view = new RectangleF(World(Point.Empty), new SizeF(Width / ScaleFactor, Height / ScaleFactor));
+        DrawBoundaries(g,view);
         foreach (var (p, c) in lines)
         {
             if (!RectangleF.Union(p.Bounds,c.Bounds).IntersectsWith(view)) continue;
@@ -220,7 +235,7 @@ internal sealed class MapCanvas : Control
             using var border = new Pen(b.Level == 0 ? fill.Color : Tint(accent,.62f), 1);
             using var path = Rounded(b.Bounds, b.Level == 0 ? 13 : 8);
             g.FillPath(fill,path); g.DrawPath(border,path);
-            if (b.Topic.Id == selected)
+            if (objectId is null && imageId is null && (b.Topic.Id == selected || extraTopics.Contains(b.Topic.Id)))
             {
                 using var selection = new Pen(Green, 1.6f);
                 using var outline = Rounded(RectangleF.Inflate(b.Bounds, 3, 3), 10);
@@ -238,6 +253,7 @@ internal sealed class MapCanvas : Control
                     g.DrawImage(picture,area.X+(area.Width-w)/2,area.Y+(area.Height-h)/2,w,h);
                 }
                 else g.DrawString("图片", smallFont, ink, area, centered);
+                if (imageId==b.Topic.Id) DrawImageHandles(g,area);
                 contentTop += image.Height+6;
             }
             float textY = b.Labels.Length == 0 ? (contentTop+b.Bounds.Bottom-b.TitleHeight)/2 : contentTop+7;
@@ -254,6 +270,7 @@ internal sealed class MapCanvas : Control
                 g.DrawString(b.Hidden.ToString(), smallFont, badgeText, badge, centered);
             }
         }
+        DrawRelations(g,view);
     }
 
     static RectangleF Badge(Box b)
@@ -265,22 +282,26 @@ internal sealed class MapCanvas : Control
     {
         base.OnMouseDown(e);
         Focus(); FinishTitle(true);
+        using (var g=CreateGraphics()) LayoutIfNeeded(g);
         if (e.Button is MouseButtons.Right or MouseButtons.Middle)
         { panDown = true; Capture = true; dragged = false; pressAt = last = e.Location; return; }
         if (e.Button != MouseButtons.Left) return;
         var p = World(e.Location);
+        if (PressObject(e,p)) return;
         foreach (var b in boxes.Values)
         {
             if (b.Hidden > 0 && Badge(b).Contains(p)) { FoldRequested?.Invoke(b.Topic.Id); return; }
             if (!b.Bounds.Contains(p)) continue;
-            Selected?.Invoke(b.Topic.Id);
-            if (e.Clicks == 2) BeginRename();
+            PickTopic(b,e);
+            if (e.Clicks == 2 && imageId is null && relationFrom is null) BeginRename();
             return;
         }
+        PressBackground(e,p);
     }
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (MoveObject(e.Location)) return;
         if (!panDown) return;
         dragged |= Math.Abs(e.X-pressAt.X)+Math.Abs(e.Y-pressAt.Y)>4;
         if (!dragged) return;
@@ -290,8 +311,10 @@ internal sealed class MapCanvas : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (e.Button==MouseButtons.Left && ReleaseObject()) return;
         if (!panDown) return;
         panDown = false; Capture = false; Cursor = Cursors.Default;
+        if (!dragged && e.Button==MouseButtons.Right) ShowCanvasMenu(e);
     }
     protected override void OnMouseWheel(MouseEventArgs e)
     {
@@ -319,7 +342,7 @@ internal sealed class MapCanvas : Control
         using var g = CreateGraphics();
         LayoutIfNeeded(g);
         if (boxes.Count == 0) return;
-        RectangleF all = boxes.Values.Select(b => b.Bounds).Aggregate(RectangleF.Union);
+        RectangleF all = boxes.Values.Select(b => b.Bounds).Concat(AnnotationBounds()).Aggregate(RectangleF.Union);
         zoom = Math.Clamp(Math.Min((Width-64)/Math.Max(1,all.Width),(Height-64)/Math.Max(1,all.Height))*96f/DeviceDpi,.08f,1f);
         pan = new(-(all.X+all.Width/2)*ScaleFactor, -(all.Y+all.Height/2)*ScaleFactor);
         ZoomChanged?.Invoke(); Invalidate();
@@ -327,6 +350,7 @@ internal sealed class MapCanvas : Control
 
     public void BeginRename()
     {
+        if (objectId is not null) { RenameObject(); return; }
         if (editor is not null || !IsHandleCreated) return;
         using var g = CreateGraphics();
         LayoutIfNeeded(g);
@@ -364,6 +388,7 @@ internal sealed class MapCanvas : Control
 
     public void FinishTitle(bool commit)
     {
+        FinishObjectTitle(commit);
         if (editor is null || editingId is null) return;
         var input = editor; var id = editingId; var value = draft;
         editor = null; editingId = null; invalidScene = true;
