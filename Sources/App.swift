@@ -9,6 +9,13 @@ enum MozhiApp {
             NativeMCP.run()
             return
         }
+        #if MOZHI_VERIFY
+        // Run file-only checks before AppKit can open the fixture directory as a document.
+        if CommandLine.arguments.contains("--windows-roundtrip"), let folder = EditorVerification.folder {
+            EditorVerification.run(at: folder)
+            return
+        }
+        #endif
         let app = NSApplication.shared
         let documents = RecentDocumentController()
         let delegate = MozhiDelegate()
@@ -77,11 +84,8 @@ final class MozhiDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSDocumentController.shared.autosavingDelay = 2
         #if MOZHI_VERIFY
-        if let option = CommandLine.arguments.firstIndex(of: "--verify"),
-           CommandLine.arguments.indices.contains(option + 1) {
-            DispatchQueue.main.async {
-                EditorVerification.run(at: URL(fileURLWithPath: CommandLine.arguments[option + 1], isDirectory: true))
-            }
+        if let folder = EditorVerification.folder {
+            DispatchQueue.main.async { EditorVerification.run(at: folder) }
             return
         }
         #endif

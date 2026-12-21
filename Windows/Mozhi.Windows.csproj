@@ -16,6 +16,7 @@
   <ItemGroup>
     <Using Include="System.IO" />
     <Compile Remove="Core/**" />
+    <None Update="MozhiDocument.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <ProjectReference Include="Core/Mozhi.Core.csproj" />
   </ItemGroup>
 </Project>

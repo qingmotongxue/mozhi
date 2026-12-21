@@ -16,6 +16,7 @@ internal static class Program
             return;
         }
         ApplicationConfiguration.Initialize();
+        DocumentAssociation.Register();
         Application.Run(new EditorWindow(args.FirstOrDefault()));
     }
 }

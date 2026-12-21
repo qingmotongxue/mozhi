@@ -67,6 +67,17 @@ public sealed class McpServer
 
     public void Run(TextReader input, TextWriter output)
     {
+        try { ProcessRequests(input, output); }
+        finally
+        {
+            foreach (var session in docs.Values) session.Doc.Dispose();
+            docs.Clear();
+            active = null;
+        }
+    }
+
+    void ProcessRequests(TextReader input, TextWriter output)
+    {
         while (input.ReadLine() is { } line)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
@@ -174,6 +185,7 @@ public sealed class McpServer
             case "mozhi_close_document":
                 if (s.Dirty) throw new InvalidOperationException("请先保存文档。");
                 docs.Remove(s.Id);
+                s.Doc.Dispose();
                 if (active == s) active = docs.Values.LastOrDefault();
                 return new { documentId = s.Id, closed = true };
             default: throw new ArgumentException("未知工具。");

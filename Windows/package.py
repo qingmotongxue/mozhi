@@ -49,6 +49,8 @@ def main():
         with ZipFile(package, "w", ZIP_DEFLATED, compresslevel=5) as archive:
             if not (published / "Mozhi.exe").is_file():
                 raise RuntimeError("Missing Windows executable")
+            if not (published / "MozhiDocument.ico").is_file():
+                raise RuntimeError("Missing Windows document icon")
             for path in sorted(published.rglob("*")):
                 if path.is_file() and path.suffix.lower() != ".pdb":
                     archive.write(path, path.relative_to(published).as_posix())

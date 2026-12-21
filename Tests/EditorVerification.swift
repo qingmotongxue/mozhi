@@ -9,16 +9,22 @@ enum EditorVerification {
 
     private static let type = "org.xmind.openformat.xmind"
 
+    static var folder: URL? {
+        guard let option = CommandLine.arguments.firstIndex(of: "--verify"),
+              CommandLine.arguments.indices.contains(option + 1) else { return nil }
+        return URL(fileURLWithPath: CommandLine.arguments[option + 1], isDirectory: true)
+    }
+
     static func run(at folder: URL) {
         do {
+            if CommandLine.arguments.contains("--windows-roundtrip") {
+                try verifyWindowsRoundTrip(at: folder)
+                print("PASS: macOS read Windows recovery files and edited rich text, boundaries, curves and pictures")
+                exit(EXIT_SUCCESS)
+            }
             if CommandLine.arguments.contains("--markdown-export") {
                 try verifyMarkdownExport(at: folder)
                 print("PASS: Native Save As, Markdown export, workbook structure and document identity")
-                exit(EXIT_SUCCESS)
-            }
-            if CommandLine.arguments.contains("--windows-roundtrip") {
-                try verifyWindowsRoundTrip(at: folder)
-                print("PASS: macOS opened and edited both Windows files with rich text, boundaries, curves and pictures")
                 exit(EXIT_SUCCESS)
             }
             if CommandLine.arguments.contains("--topic-inserts") {
@@ -324,6 +330,17 @@ enum EditorVerification {
 
     private static func verifyWindowsRoundTrip(at folder: URL) throws {
         for format in ["modern", "legacy"] {
+            let recovered = folder.appendingPathComponent("\(format)-recovery/框架思维导图-222.xmind")
+            var recoveredBook = Workbook()
+            let saved = try XMindFile(data: Data(contentsOf: recovered), workbook: &recoveredBook)
+            let savedRoot = recoveredBook.sheets[0].root
+            guard savedRoot.title == "保留本地修改",
+                  savedRoot.children().contains(where: { $0.title == "删除后新增" }),
+                  let savedImage = savedRoot.imagePath, let imageData = saved.imageData(at: savedImage), NSImage(data: imageData) != nil,
+                  let attachment = savedRoot.children().compactMap({ $0.attachmentPath }).first,
+                  let data = try saved.attachmentData(at: attachment), !data.isEmpty else {
+                throw Failure("Missing edits or resources in recovered Windows \(format) file")
+            }
             let source = folder.appendingPathComponent("parity-\(format).xmind")
             var book = Workbook()
             let container = try XMindFile(data: Data(contentsOf: source), workbook: &book)

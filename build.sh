@@ -22,9 +22,7 @@ fi
 app="${1:-"$project/build/$app_name.app"}"
 
 xcrun swiftc "${swift_flags[@]}" "${sources[@]}" -o "$stage/Contents/MacOS/Mozhi"
-if [[ -f "$project/Resources/Mozhi.icns" ]]; then
-  cp "$project/Resources/Mozhi.icns" "$stage/Contents/Resources/Mozhi.icns"
-fi
+cp "$project/Resources/Mozhi.icns" "$project/Resources/MozhiDocument.icns" "$stage/Contents/Resources/"
 /usr/bin/xattr -cr "$stage"
 /usr/bin/codesign --force --sign - --timestamp=none "$stage"
 /usr/bin/ditto --norsrc --noextattr "$stage" "$app"

@@ -36,6 +36,7 @@ internal static class ParityChecks
         }
         foreach (string format in new[]{"modern","legacy"})
         {
+            CheckSaveRecovery(fixtures, output, format);
             string file=Path.Combine(output,"parity-"+format+".xmind");
             var doc=MapDocument.Open(Path.Combine(fixtures,format+"-original.xmind")); var sheet=doc.Sheets[0];
             var root=sheet.Root; var a=root.Insert("双端笔记"); var b=root.Insert("关联目标");
@@ -101,6 +102,51 @@ internal static class ParityChecks
             }
         }
         Console.WriteLine("PASS image resize bounds, portrait and landscape");
+    }
+
+    static void CheckSaveRecovery(string fixtures, string output, string format)
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(output, format + "-recovery")).FullName;
+        string path = Path.Combine(folder, "框架思维导图-222.xmind");
+        string moved = Path.Combine(folder, "已移走.xmind");
+        string resource = format == "modern" ? "resources/说明.txt" : "attachments/fixture.txt";
+        File.Copy(Path.Combine(fixtures, format + "-original.xmind"), path, true);
+        using var book = MapDocument.Open(path);
+        var originalAsset = book.ReadAsset(resource, 1024)!;
+        File.Move(path, moved, true);
+        book.Sheets[0].Root.Title = "移动后继续编辑";
+        Check(book.ReadAsset(resource, 1024)!.SequenceEqual(originalAsset), "read assets after moving original");
+        string image = book.ImportImage(book.Sheets[0].Root, Png, "image/png", 20, 20);
+        book.Save(path);
+        using (var restored = MapDocument.Open(path))
+        {
+            Check(restored.Sheets[0].Root.Title == "移动后继续编辑" &&
+                  restored.ReadAsset(resource, 1024)!.SequenceEqual(originalAsset), "recreate original with attachments");
+        }
+        File.Delete(path);
+        book.Sheets[0].Root.Insert("删除后新增");
+        var copy = Path.Combine(folder, "导图副本.xmind");
+        book.Save(copy);
+        using (var reopened = MapDocument.Open(copy))
+        {
+            Check(reopened.ReadAsset(image, 1024)!.SequenceEqual(Png) &&
+                  reopened.ReadAsset(resource, 1024)!.SequenceEqual(originalAsset) &&
+                  reopened.Sheets[0].Root.Children().Any(c => c.Title == "删除后新增"),
+                  "save as after deletion preserves saved images, attachments and edits");
+        }
+        File.Copy(moved, copy, true);
+        book.Sheets[0].Root.Title = "保留本地修改";
+        try { book.Save(copy); throw new Exception("overwrote an external change"); }
+        catch (IOException) { }
+        Check(File.ReadAllBytes(copy).SequenceEqual(File.ReadAllBytes(moved)), "leave external content intact");
+        try { book.Save(Path.Combine(folder, "目录不存在", "失败.xmind")); throw new Exception("missing directory"); }
+        catch (DirectoryNotFoundException) { }
+        Check(book.FilePath == copy, "failed save keeps document identity");
+        book.Save(path);
+        using var final = MapDocument.Open(path);
+        Check(final.Sheets[0].Root.Title == "保留本地修改" && final.ReadAsset(image, 1024)!.SequenceEqual(Png),
+              "save to a new destination after a conflict and failed retry");
+        Console.WriteLine($"PASS {format} save recovery after move, delete, external replacement and missing folder");
     }
 
     static void CheckBranchDrops(MapDocument doc, Sheet sheet, Topic first, Topic second, Topic free, string output)

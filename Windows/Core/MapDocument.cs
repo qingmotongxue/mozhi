@@ -8,7 +8,7 @@ using System.Xml.Linq;
 
 namespace Mozhi.Core;
 
-public sealed partial class MapDocument
+public sealed partial class MapDocument : IDisposable
 {
     internal static string ProductVersion => typeof(MapDocument).Assembly.GetName().Version!.ToString(3);
     const int ContentLimit = 48 * 1024 * 1024;
@@ -17,6 +17,7 @@ public sealed partial class MapDocument
     static readonly JsonSerializerOptions WriteOptions = new() { MaxDepth = 768 };
     JsonArray? json;
     XDocument? xml;
+    ZipArchive? resources;
     byte[]? originalDigest;
     public string? FilePath { get; private set; }
     public bool Legacy => xml is not null;
@@ -52,9 +53,54 @@ public sealed partial class MapDocument
     {
         path = Path.GetFullPath(path);
         using var input = File.OpenRead(path);
-        var doc = new MapDocument { FilePath = path, originalDigest = SHA256.HashData(input) };
+        var archive = CaptureArchive(input, out var digest);
+        try
+        {
+            var doc = new MapDocument { FilePath = path, originalDigest = digest, resources = archive };
+            doc.LoadArchive(archive);
+            return doc;
+        }
+        catch
+        {
+            archive.Dispose();
+            throw;
+        }
+    }
+
+    // A workbook can outlive its path. Keep the compressed resource data independent of
+    // the original file, and spill large archives to a private, short-lived file.
+    static ZipArchive CaptureArchive(Stream input, out byte[] digest)
+    {
         input.Position = 0;
-        using var archive = new ZipArchive(input, ZipArchiveMode.Read);
+        Stream copy = input.Length <= 2 * 1024 * 1024
+            ? new MemoryStream((int)input.Length)
+            : new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose);
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[64 * 1024];
+            int count;
+            while ((count = input.Read(buffer)) > 0)
+            {
+                copy.Write(buffer, 0, count);
+                hash.AppendData(buffer, 0, count);
+            }
+            digest = hash.GetHashAndReset();
+            copy.Position = 0;
+            return new ZipArchive(copy, ZipArchiveMode.Read);
+        }
+        catch
+        {
+            copy.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose() => resources?.Dispose();
+
+    void LoadArchive(ZipArchive archive)
+    {
         long total = 0;
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in archive.Entries)
@@ -67,9 +113,8 @@ public sealed partial class MapDocument
             ?? throw new InvalidDataException("文件中没有可读取的 XMind 导图。");
         if (content.Length > ContentLimit) throw new InvalidDataException("导图内容过大。");
         using var data = content.Open();
-        doc.LoadContent(data, content.FullName == "content.xml");
-        doc.archivedImageRefs = doc.ImageReferences();
-        return doc;
+        LoadContent(data, content.FullName == "content.xml");
+        archivedImageRefs = ImageReferences();
     }
 
     void LoadContent(Stream data, bool legacy)
@@ -146,10 +191,8 @@ public sealed partial class MapDocument
     public byte[]? ReadAsset(string path, long limit)
     {
         if (pendingAssets.TryGetValue(path,out var pending)) return pending.Data.Length <= limit ? pending.Data.ToArray() : null;
-        if (FilePath is null || !(path.StartsWith("attachments/") || path.StartsWith("resources/"))) return null;
-        using var file = File.OpenRead(FilePath);
-        using var archive = new ZipArchive(file, ZipArchiveMode.Read);
-        var entry = archive.GetEntry(path);
+        if (!(path.StartsWith("attachments/") || path.StartsWith("resources/"))) return null;
+        var entry = resources?.GetEntry(path);
         if (entry is null || entry.Length > limit) return null;
         using var source = entry.Open();
         using var output = new MemoryStream(checked((int)entry.Length));
@@ -157,8 +200,12 @@ public sealed partial class MapDocument
         return output.ToArray();
     }
 
-    // Keep ZIP resources on disk. Check the source while holding the read handle so a stale editor
-    // cannot silently save over another application’s more recent work.
+    static FileStream? OpenExisting(string path)
+    {
+        try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        catch (FileNotFoundException) { return null; }
+    }
+
     public void Save(string path, bool replaceExisting = true)
     {
         path = Path.GetFullPath(path);
@@ -170,26 +217,19 @@ public sealed partial class MapDocument
         var content = Snapshot();
         if (content.Length > ContentLimit) throw new InvalidDataException("导图内容过大。");
         string temporary = Path.Combine(Path.GetDirectoryName(path)!, "." + Guid.NewGuid().ToString("N") + ".tmp");
+        ZipArchive? nextArchive = null;
         try
         {
             // Serialize cooperating saves to this destination, including saves from a separate MCP process.
             string lockPath = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileName(path) + ".mozhi-lock");
             using var saveLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
-            using var source = FilePath is null ? null : new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (source is not null)
-            {
-                if (!SHA256.HashData(source).AsSpan().SequenceEqual(originalDigest))
-                    throw new IOException("磁盘上的文件已更改。请重新打开文件后再编辑。");
-                source.Position = 0;
-            }
             byte[] digest;
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
             {
                 using (var output = new ZipArchive(file, ZipArchiveMode.Create, true))
                 {
-                    using var original = source is null ? null : new ZipArchive(source, ZipArchiveMode.Read, true);
-                    WriteResources(output,original);
-                    if (original is null)
+                    WriteResources(output, resources);
+                    if (resources is null)
                     {
                         var metadata = new JsonObject { ["creator"] = new JsonObject { ["name"] = "墨枝", ["version"] = ProductVersion },
                             ["activeSheetId"] = Sheets[0].Id, ["dataStructureVersion"] = "2" };
@@ -198,16 +238,28 @@ public sealed partial class MapDocument
                     Write(output, ContentName, content);
                 }
                 file.Flush(true);
-                file.Position = 0;
-                digest = SHA256.HashData(file);
+                nextArchive = CaptureArchive(file, out digest);
             }
-            File.Move(temporary, path, sameFile || replaceExisting);
+            // Only a write back to the current path depends on its on-disk version. If
+            // it vanished, recreate it without clobbering a file that appears meanwhile.
+            using var current = sameFile ? OpenExisting(path) : null;
+            if (current is not null && !SHA256.HashData(current).AsSpan().SequenceEqual(originalDigest))
+                throw new IOException("原文件已被其他程序修改，请将当前导图另存为新文件。");
+            File.Move(temporary, path, sameFile ? current is not null : replaceExisting);
+            var previous = resources;
+            resources = nextArchive;
+            nextArchive = null;
             FilePath = path;
             originalDigest = digest;
+            previous?.Dispose();
             archivedImageRefs = ImageReferences();
             foreach (var key in pendingAssets.Keys.Where(archivedImageRefs.Contains).ToArray()) pendingAssets.Remove(key);
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally
+        {
+            nextArchive?.Dispose();
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
     }
 
     static void Write(ZipArchive archive, string name, byte[] data)

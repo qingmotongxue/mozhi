@@ -169,6 +169,7 @@ internal sealed partial class EditorWindow : Form
 
     void SetDocument(MapDocument next)
     {
+        if (!ReferenceEquals(doc, next)) doc.Dispose();
         doc = next;
         sheetId = doc.Sheets[0].Id; selected = Current.Root.Id; shownId="";
         undo.Clear(); redo.Clear(); revision=savedRevision=serial=0;
@@ -424,38 +425,58 @@ internal sealed partial class EditorWindow : Form
     bool Save(bool saveAs, bool markdown = false)
     {
         if (!CommitInputs()) return false;
-        var path=doc.FilePath;
-        if (saveAs || path is null)
+        var path = doc.FilePath;
+        bool recover = false;
+        try
         {
+            if (!saveAs && path is not null)
+            {
+                try { return SaveWorkbook(path); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // Save As reads the open workbook, even if its previous folder is gone or locked.
+                    recover = true;
+                }
+            }
             var extension = markdown ? "md" : "xmind";
             var stem = path is null ? "未命名" : Path.GetFileNameWithoutExtension(path);
-            using var picker = new SaveFileDialog {
+            using var picker = new SaveFileDialog
+            {
+                Title = recover ? "原文件已变化或无法写入，请选择新位置保存导图" : "另存为",
                 Filter = "XMind 导图 (*.xmind)|*.xmind|Markdown 大纲 (*.md)|*.md",
                 FilterIndex = markdown ? 2 : 1, DefaultExt = extension, AddExtension = true, OverwritePrompt = true,
-                FileName = stem + "." + extension, InitialDirectory = Path.GetDirectoryName(path) ?? ""
+                FileName = stem + (recover ? "-副本." : ".") + extension,
+                InitialDirectory = recover ? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+                                           : Path.GetDirectoryName(path) ?? ""
             };
-            picker.FileOk += (_, e) => {
+            picker.FileOk += (_, e) =>
+            {
                 var expected = picker.FilterIndex == 2 ? ".md" : ".xmind";
                 if (Path.GetExtension(picker.FileName).Equals(expected, StringComparison.OrdinalIgnoreCase)) return;
                 e.Cancel = true;
                 MessageBox.Show("所选格式的文件名需以 " + expected + " 结尾。", "墨枝", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
-            if (picker.ShowDialog(this)!=DialogResult.OK) return false;
-            path=picker.FileName;
-            markdown = picker.FilterIndex == 2;
-        }
-        try
-        {
-            if (markdown)
-            {
-                doc.ExportMarkdown(path);
-                Notice("已导出 Markdown");
-                return true;
-            }
-            doc.Save(path); savedRevision=revision; Remember(path); Caption(); Notice("已保存");
+            if (picker.ShowDialog(this) != DialogResult.OK) return false;
+            if (picker.FilterIndex == 1) return SaveWorkbook(picker.FileName);
+            doc.ExportMarkdown(picker.FileName);
+            Notice("已导出 Markdown");
             return true;
         }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Notice("保存失败，修改仍在窗口中。请按 Ctrl+Shift+S 选择其他位置。");
+            return false;
+        }
         catch(Exception e) { Error(e); return false; }
+    }
+    bool SaveWorkbook(string path)
+    {
+        doc.Save(path);
+        savedRevision = revision;
+        Remember(path);
+        Caption();
+        Notice("已保存");
+        return true;
     }
     bool MayLeave()
     {
@@ -532,5 +553,13 @@ internal sealed partial class EditorWindow : Form
         }
         return base.ProcessCmdKey(ref msg,keys);
     }
-    protected override void Dispose(bool disposing) { if (disposing) clearFeedback.Dispose(); base.Dispose(disposing); }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            clearFeedback.Dispose();
+            doc.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 }

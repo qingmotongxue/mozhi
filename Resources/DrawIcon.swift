@@ -238,7 +238,73 @@ private func block(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFlo
     NSBezierPath(roundedRect: CGRect(x: x, y: y, width: width, height: height), xRadius: radius, yRadius: radius).fill()
 }
 
-private func render(_ icon: Icon, pixels: Int, to url: URL) throws {
+private func drawDocument(pixels: Int) {
+    let small = pixels <= 40
+    let page = NSBezierPath()
+    page.move(151, 879)
+    page.curve(242, 970, 151, 934, 187, 970)
+    page.line(619, 970)
+    page.curve(672, 948, 643, 970, 657, 963)
+    page.line(851, 769)
+    page.curve(873, 716, 866, 754, 873, 740)
+    page.line(873, 145)
+    page.curve(782, 54, 873, 90, 837, 54)
+    page.line(242, 54)
+    page.curve(151, 145, 187, 54, 151, 90)
+    page.close()
+
+    NSGraphicsContext.saveGraphicsState()
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
+    shadow.shadowBlurRadius = 24
+    shadow.shadowOffset = CGSize(width: 0, height: -12)
+    shadow.set()
+    NSColor.white.setFill()
+    page.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSGradient(starting: .white, ending: color(0xF1F5F2))?.draw(in: page, angle: -85)
+
+    let fold = NSBezierPath()
+    fold.move(632, 969)
+    fold.line(632, 799)
+    fold.curve(698, 733, 632, 758, 657, 733)
+    fold.line(871, 733)
+    fold.close()
+    NSGraphicsContext.saveGraphicsState()
+    page.addClip()
+    shadow.shadowBlurRadius = 16
+    shadow.shadowOffset = CGSize(width: -5, height: -8)
+    shadow.set()
+    color(0xD6E4DC).setFill()
+    fold.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSGradient(starting: color(0xE2ECE6), ending: .white)?.draw(in: fold, angle: 36)
+    color(small ? 0x889E92 : 0xB2C1B8).setStroke()
+    page.lineWidth = max(4, 780 / CGFloat(pixels))
+    page.stroke()
+
+    NSGraphicsContext.saveGraphicsState()
+    let size: CGFloat = small ? 552 : 414
+    let transform = NSAffineTransform()
+    transform.translateX(by: 512, yBy: small ? 401 : 488)
+    transform.scale(by: size / 848)
+    transform.translateX(by: -512, yBy: -516)
+    transform.concat()
+    Icon.appIcon.draw(showsShadow: false)
+    NSGraphicsContext.restoreGraphicsState()
+
+    if !small {
+        let label = NSAttributedString(string: "XMIND", attributes: [
+            .font: NSFont.systemFont(ofSize: 133, weight: .semibold),
+            .foregroundColor: color(0x284F40),
+            .kern: 3
+        ])
+        let bounds = label.size()
+        label.draw(at: CGPoint(x: 512 - bounds.width / 2, y: 193 - bounds.height / 2))
+    }
+}
+
+private func raster(pixels: Int, draw: () -> Void) throws -> Data {
     guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
@@ -247,14 +313,48 @@ private func render(_ icon: Icon, pixels: Int, to url: URL) throws {
     NSGraphicsContext.current = graphics
     let scale = CGFloat(pixels) / 1024
     graphics.cgContext.scaleBy(x: scale, y: scale)
-    icon.draw(showsShadow: pixels >= 64)
+    draw()
     NSGraphicsContext.restoreGraphicsState()
     guard let png = bitmap.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
-    try png.write(to: url)
+    return png
+}
+
+private func render(_ icon: Icon, pixels: Int, to url: URL) throws {
+    try raster(pixels: pixels) { icon.draw(showsShadow: pixels >= 64) }.write(to: url)
+}
+
+// Use the same artwork for Finder and Explorer, with a simplified mark for list views.
+private func documentIcons(folder: URL, windows: URL) throws {
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    for size in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let pixels = size * scale
+            let filename = "icon_\(size)x\(size)" + (scale == 2 ? "@2x.png" : ".png")
+            try raster(pixels: pixels) { drawDocument(pixels: pixels) }
+                .write(to: folder.appendingPathComponent(filename))
+        }
+    }
+    let sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
+    var directory = Data([0, 0, 1, 0, UInt8(sizes.count), 0])
+    var images = Data()
+    let dataOffset = 6 + sizes.count * 16
+    for size in sizes {
+        let png = try raster(pixels: size) { drawDocument(pixels: size) }
+        let dimension = UInt8(truncatingIfNeeded: size) // ICO encodes 256 as zero.
+        directory.append(contentsOf: [dimension, dimension, 0, 0, 1, 0, 32, 0])
+        for field in [png.count, dataOffset + images.count] {
+            withUnsafeBytes(of: UInt32(field).littleEndian) { directory.append(contentsOf: $0) }
+        }
+        images.append(png)
+    }
+    try (directory + images).write(to: windows)
 }
 
 private func run(_ arguments: [String]) throws {
-    if arguments.count == 2, arguments[0] == "--variants" {
+    if arguments.count == 3, arguments[0] == "--document" {
+        try documentIcons(folder: URL(fileURLWithPath: arguments[1], isDirectory: true),
+                          windows: URL(fileURLWithPath: arguments[2]))
+    } else if arguments.count == 2, arguments[0] == "--variants" {
         let folder = URL(fileURLWithPath: arguments[1], isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for icon in Icon.allCases {
@@ -270,7 +370,7 @@ private func run(_ arguments: [String]) throws {
     } else if arguments.count == 1 {
         try render(.appIcon, pixels: 1024, to: URL(fileURLWithPath: arguments[0]))
     } else {
-        FileHandle.standardError.write(Data("Usage: swift DrawIcon.swift OUTPUT.png | --variants DIRECTORY | --iconset DIRECTORY.iconset\n".utf8))
+        FileHandle.standardError.write(Data("Usage: swift DrawIcon.swift OUTPUT.png | --variants DIRECTORY | --iconset DIRECTORY.iconset | --document DIRECTORY.iconset OUTPUT.ico\n".utf8))
         exit(64)
     }
 }
